@@ -16,7 +16,8 @@ concurrency:
 
 jobs:
   build:
-    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}${{ matrix.goarm && format('v{0}', matrix.goarm) || '' }}${{ matrix.gomips && format('-{0}', matrix.gomips) || '' }}
+    if: github.ref_type == 'branch'
     runs-on: ubuntu-26.04
     timeout-minutes: 25
     strategy:
@@ -46,7 +47,8 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v7
         with:
-          go-version-file: 'go.mod'
+          go-version: '1.22'
+          check-latest: true
           cache: false
 
       - name: Install UPX
@@ -87,30 +89,32 @@ jobs:
             ARCH_SUFFIX="${ARCH_SUFFIX}-${GOMIPS}"
           fi
 
+          echo "Go 版本: $(go version)"
           echo "正在编译架构: ${ARCH_SUFFIX}"
 
-          # 2. 编译二进制文件（保留默认内联优化，不含 with_gvisor，适配 TUN System 堆栈）
+          # 2. 编译二进制文件（Go 1.22 最小基础体积 + 默认内联性能 + 不含 with_gvisor）
           go build -trimpath \
             -ldflags="-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=${MIHOMO_VERSION}" \
-            -o clash .
+            -o clash.raw .
 
-          RAW_SIZE=$(du -h clash | cut -f1)
-          echo "编译完成，原始体积: ${RAW_SIZE}，开始执行 UPX 极限压缩..."
+          RAW_SIZE=$(du -h clash.raw | cut -f1)
+          echo "编译完成，原始体积: ${RAW_SIZE} ($(stat -c%s clash.raw) bytes)，开始执行 UPX 极限压缩..."
 
-          # 3. UPX 压缩（带超时封顶、原文件回滚与实际命中方式记录）
-          cp clash clash.raw
-          if timeout 480 upx --best --lzma --all-filters clash; then
+          # 3. UPX 5.3.1 极限压缩（独立输出文件 + 超时强杀兜底 + 实际命中策略记录）
+          rm -f clash.upx
+          if timeout -k 10 480 upx --best --lzma --all-filters -o clash.upx clash.raw; then
             PACK_MODE="lzma+all-filters"
           else
-            cp -f clash.raw clash
-            if upx --best --lzma clash; then
+            rm -f clash.upx
+            if upx --best --lzma -o clash.upx clash.raw; then
               PACK_MODE="lzma"
             else
-              cp -f clash.raw clash
-              upx --best clash
+              rm -f clash.upx
+              upx --best -o clash.upx clash.raw
               PACK_MODE="nrv-best"
             fi
           fi
+          mv -f clash.upx clash
           rm -f clash.raw
           upx -t clash
 
@@ -119,11 +123,11 @@ jobs:
             ./clash -v
           fi
 
-          # 4. 固定权限位与元数据打包为 tar.gz
+          # 4. ustar 兼容格式 + 最高级别确定性 gzip 打包为 tar.gz
           TAR_NAME="clash-${ARCH_SUFFIX}.tar.gz"
-          tar --owner=0 --group=0 --numeric-owner --mode='0755' --mtime='@0' -cf - clash | gzip -9n > "${TAR_NAME}"
+          tar --format=ustar --owner=0 --group=0 --numeric-owner --mode='0755' --mtime='@0' -cf - clash | gzip -9n > "${TAR_NAME}"
 
-          echo "压缩策略: ${PACK_MODE} | 原始 ${RAW_SIZE} -> UPX $(du -h clash | cut -f1) -> tar.gz $(du -h "${TAR_NAME}" | cut -f1)"
+          echo "压缩策略: ${PACK_MODE} | 原始 ${RAW_SIZE} -> UPX $(du -h clash | cut -f1) ($(stat -c%s clash) bytes) -> tar.gz $(du -h "${TAR_NAME}" | cut -f1) ($(stat -c%s "${TAR_NAME}") bytes)"
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v7
@@ -145,13 +149,18 @@ jobs:
     steps:
       - name: Checkout Current Repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
 
-      - name: Create Target Directory
-        run: mkdir -p mihomo
+      - name: Prepare Target Directory
+        run: |
+          mkdir -p mihomo
+          rm -f mihomo/clash-*.tar.gz
 
       - name: Download Built Binaries
         uses: actions/download-artifact@v8
         with:
+          pattern: core-*
           path: mihomo/
           merge-multiple: true
 
@@ -176,6 +185,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "No changes to commit"
           else
-            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (UPX)"
+            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (Go 1.22 + UPX 5.3.1)"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
