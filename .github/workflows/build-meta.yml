@@ -1,15 +1,24 @@
 name: Compile, Compress and Push Meta Core
 
 env:
-  MIHOMO_VERSION: v1.19.30
+  MIHOMO_VERSION: v1.19.35
+  UPX_VERSION: 5.3.1
 
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: build-mihomo-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -27,20 +36,38 @@ jobs:
 
     steps:
       - name: Checkout Source Code
-        uses: actions/checkout@main
+        uses: actions/checkout@v7
         with:
           repository: MetaCubeX/mihomo
           ref: refs/tags/${{ env.MIHOMO_VERSION }}
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Setup Go
-        uses: actions/setup-go@main
+        uses: actions/setup-go@v7
         with:
-          go-version: '1.22'
-          check-latest: true
+          go-version-file: 'go.mod'
+          cache: false
 
       - name: Install UPX
-        run: sudo apt-get update && sudo apt-get install -y upx-ucl
+        env:
+          UPX_SHA256: a559745c9de96101f77cab4a71c396556181b748fcade73e51cc5a6268dcecad
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+          ARCHIVE="${TMP_DIR}/upx-${UPX_VERSION}-amd64_linux.tar.xz"
+
+          curl -fsSL --retry 3 --retry-all-errors \
+            "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/upx-${UPX_VERSION}-amd64_linux.tar.xz" \
+            -o "${ARCHIVE}"
+          echo "${UPX_SHA256}  ${ARCHIVE}" | sha256sum -c -
+
+          tar -xJ -C "${TMP_DIR}" -f "${ARCHIVE}" "upx-${UPX_VERSION}-amd64_linux/upx"
+          mkdir -p "${HOME}/.local/bin"
+          install -m 0755 "${TMP_DIR}/upx-${UPX_VERSION}-amd64_linux/upx" "${HOME}/.local/bin/upx"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.local/bin/upx" --version
 
       - name: Build, UPX and Package
         env:
@@ -50,78 +77,105 @@ jobs:
           GOARM: ${{ matrix.goarm }}
           GOMIPS: ${{ matrix.gomips }}
         run: |
+          set -euo pipefail
+
           # 1. 确定架构后缀名称
           ARCH_SUFFIX="${GOOS}-${GOARCH}"
-          if [ -n "${GOARM}" ]; then
+          if [ -n "${GOARM:-}" ]; then
             ARCH_SUFFIX="${ARCH_SUFFIX}v${GOARM}"
-          elif [ -n "${GOMIPS}" ]; then
+          elif [ -n "${GOMIPS:-}" ]; then
             ARCH_SUFFIX="${ARCH_SUFFIX}-${GOMIPS}"
           fi
 
-          echo "正在编译架构: $ARCH_SUFFIX"
+          echo "正在编译架构: ${ARCH_SUFFIX}"
 
-          # 2. 编译二进制文件
-          go build -trimpath -ldflags="-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=${MIHOMO_VERSION}" -o clash .
+          # 2. 编译二进制文件（保留默认内联优化，不含 with_gvisor，适配 TUN System 堆栈）
+          go build -trimpath \
+            -ldflags="-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=${MIHOMO_VERSION}" \
+            -o clash .
 
-          echo "编译完成，开始执行 UPX 压缩..."
+          RAW_SIZE=$(du -h clash | cut -f1)
+          echo "编译完成，原始体积: ${RAW_SIZE}，开始执行 UPX 极限压缩..."
 
-          # 3. UPX 极限压缩
-          if [[ "${GOARCH}" == *"mips"* ]]; then
-            upx --best clash
+          # 3. UPX 压缩（带超时封顶、原文件回滚与实际命中方式记录）
+          cp clash clash.raw
+          if timeout 480 upx --best --lzma --all-filters clash; then
+            PACK_MODE="lzma+all-filters"
           else
-            upx --lzma --best clash
+            cp -f clash.raw clash
+            if upx --best --lzma clash; then
+              PACK_MODE="lzma"
+            else
+              cp -f clash.raw clash
+              upx --best clash
+              PACK_MODE="nrv-best"
+            fi
+          fi
+          rm -f clash.raw
+          upx -t clash
+
+          # 原生架构直接验证加壳后可执行
+          if [ "${GOOS}" = "linux" ] && [ "${GOARCH}" = "amd64" ]; then
+            ./clash -v
           fi
 
-          # 4. 打包为 tar.gz
+          # 4. 固定权限位与元数据打包为 tar.gz
           TAR_NAME="clash-${ARCH_SUFFIX}.tar.gz"
-          tar -czvf $TAR_NAME clash
+          tar --owner=0 --group=0 --numeric-owner --mode='0755' --mtime='@0' -cf - clash | gzip -9n > "${TAR_NAME}"
 
-          echo "打包成功: $TAR_NAME"
+          echo "压缩策略: ${PACK_MODE} | 原始 ${RAW_SIZE} -> UPX $(du -h clash | cut -f1) -> tar.gz $(du -h "${TAR_NAME}" | cut -f1)"
 
       - name: Upload Artifact
-        uses: actions/upload-artifact@main
+        uses: actions/upload-artifact@v7
         with:
-          name: core-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.goarm }}
-          path: "*.tar.gz"
+          name: core-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.goarm && format('v{0}', matrix.goarm) || '' }}${{ matrix.gomips && format('-{0}', matrix.gomips) || '' }}
+          path: "clash-*.tar.gz"
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 1
 
   push_to_repo:
     name: Push binaries to repository
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
     permissions:
       contents: write
 
     steps:
       - name: Checkout Current Repository
-        uses: actions/checkout@main
+        uses: actions/checkout@v7
 
       - name: Create Target Directory
         run: mkdir -p mihomo
 
       - name: Download Built Binaries
-        uses: actions/download-artifact@main
+        uses: actions/download-artifact@v8
         with:
           path: mihomo/
           merge-multiple: true
 
       - name: Commit and Push
         run: |
-          echo "=== 1. 查看 mihomo 文件夹内是否成功下载了文件 ==="
-          ls -la mihomo/
+          set -euo pipefail
 
-          echo "=== 2. 配置 Git 账号 ==="
+          if [ "${GITHUB_REF_TYPE}" != "branch" ]; then
+            echo "当前触发引用 (${GITHUB_REF}) 非分支，拒绝推送。"
+            exit 1
+          fi
+
+          for f in clash-linux-amd64.tar.gz clash-linux-arm64.tar.gz clash-linux-armv7.tar.gz clash-linux-mipsle-softfloat.tar.gz; do
+            test -s "mihomo/${f}" || { echo "缺失或空文件: mihomo/${f}"; exit 1; }
+          done
+
+          ls -lh mihomo/
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
+          git add -A mihomo/
 
-          echo "=== 3. 将文件加入 Git 暂存区 ==="
-          git add mihomo/
-
-          echo "=== 4. 查看当前 Git 状态 ==="
-          git status
-
-          echo "=== 5. 尝试提交代码 ==="
-          git commit -m "Auto-update Mihomo Core (UPX Compressed)" || echo "No changes to commit"
-
-          echo "=== 6. 强制推送到仓库 ==="
-          git push origin HEAD --force
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (UPX)"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
