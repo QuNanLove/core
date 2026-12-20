@@ -1,5 +1,8 @@
 name: Compile, Compress and Push Meta Core
 
+env:
+  MIHOMO_VERSION: v1.19.30
+
 on:
   workflow_dispatch:
 
@@ -27,7 +30,7 @@ jobs:
         uses: actions/checkout@main
         with:
           repository: MetaCubeX/mihomo
-          ref: refs/tags/v1.19.30
+          ref: refs/tags/${{ env.MIHOMO_VERSION }}
           fetch-depth: 1
 
       - name: Setup Go
@@ -54,25 +57,25 @@ jobs:
           elif [ -n "${GOMIPS}" ]; then
             ARCH_SUFFIX="${ARCH_SUFFIX}-${GOMIPS}"
           fi
-          
+
           echo "正在编译架构: $ARCH_SUFFIX"
-          
+
           # 2. 编译二进制文件
-          go build -trimpath -ldflags="-s -w -buildid=" -o clash .
-          
+          go build -trimpath -ldflags="-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=${MIHOMO_VERSION}" -o clash .
+
           echo "编译完成，开始执行 UPX 压缩..."
-          
+
           # 3. UPX 极限压缩
           if [[ "${GOARCH}" == *"mips"* ]]; then
             upx --best clash
           else
             upx --lzma --best clash
           fi
-          
+
           # 4. 打包为 tar.gz
           TAR_NAME="clash-${ARCH_SUFFIX}.tar.gz"
           tar -czvf $TAR_NAME clash
-          
+
           echo "打包成功: $TAR_NAME"
 
       - name: Upload Artifact
@@ -87,7 +90,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     permissions:
-      contents: write 
+      contents: write
 
     steps:
       - name: Checkout Current Repository
@@ -106,19 +109,19 @@ jobs:
         run: |
           echo "=== 1. 查看 mihomo 文件夹内是否成功下载了文件 ==="
           ls -la mihomo/
-          
+
           echo "=== 2. 配置 Git 账号 ==="
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          
+
           echo "=== 3. 将文件加入 Git 暂存区 ==="
           git add mihomo/
-          
+
           echo "=== 4. 查看当前 Git 状态 ==="
           git status
-          
+
           echo "=== 5. 尝试提交代码 ==="
           git commit -m "Auto-update Mihomo Core (UPX Compressed)" || echo "No changes to commit"
-          
+
           echo "=== 6. 强制推送到仓库 ==="
           git push origin HEAD --force
