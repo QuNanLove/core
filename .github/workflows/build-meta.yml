@@ -51,7 +51,7 @@ jobs:
           check-latest: true
           cache: false
 
-      - name: Prune Tier-1 Protocols (Go AST)
+      - name: Prune Tier-1, Server Inbounds & JLS-TLS (Go AST)
         run: |
           set -euo pipefail
           TMP_DIR="$(mktemp -d)"
@@ -82,8 +82,8 @@ jobs:
           	"strings"
           )
 
-          // openvpn 在 v1.19.30 中直接依赖 wireguard.go 的 newIPStack 与 mipstack，必须随第一梯队联动裁剪
-          var targets = map[string]bool{
+          // 1. 第一梯队出站裁剪目标（openvpn 依赖 wireguard.go 的 newIPStack 与 mipstack，需联动裁剪）
+          var outboundTargets = map[string]bool{
           	"shadowquic": true,
           	"zerotier":   true,
           	"wireguard":  true,
@@ -91,6 +91,37 @@ jobs:
           	"mieru":      true,
           	"ssh":        true,
           	"openvpn":    true,
+          }
+
+          // 2. 服务端入站裁剪目标（保留路由器必需的 tun / redir / tproxy / mixed / http / socks / tunnel / dns）
+          var inboundTargets = map[string]bool{
+          	"shadowquic":  true,
+          	"zerotier":    true,
+          	"wireguard":   true,
+          	"masque":      true,
+          	"mieru":       true,
+          	"ssh":         true,
+          	"openvpn":     true,
+          	"shadowsocks": true,
+          	"vmess":       true,
+          	"vless":       true,
+          	"trojan":      true,
+          	"hysteria2":   true,
+          	"tuic":        true,
+          	"anytls":      true,
+          	"shadowtls":   true,
+          	"snell":       true,
+          	"sudoku":      true,
+          	"trusttunnel": true,
+          	"jls":         true,
+          	"restls":      true,
+          }
+
+          var safeScalarTypes = map[string]bool{
+          	"bool": true, "string": true,
+          	"int": true, "int8": true, "int16": true, "int32": true, "int64": true,
+          	"uint": true, "uint8": true, "uint16": true, "uint32": true, "uint64": true, "uintptr": true,
+          	"byte": true, "rune": true, "float32": true, "float64": true,
           }
 
           var bannedImportSubstrs = []string{
@@ -124,9 +155,10 @@ jobs:
           	dotVerRe   = regexp.MustCompile(`\.v\d+$`)
           )
 
+          // 使用干净的 RejectOption，仅写入原节点名，不继承 dialer-proxy / interface-name 等字段
           const rejectBodySrc = `package p
           func _() {
-          	rejectOption := &outbound.RejectOption{BasicOption: basicOption}
+          	rejectOption := &outbound.RejectOption{}
           	if name, _ := mapping["name"].(string); name != "" {
           		_ = decoder.Decode(map[string]any{"name": name}, rejectOption)
           	} else {
@@ -136,13 +168,29 @@ jobs:
           }
           `
 
+          func extractBuildDirectives(src []byte) string {
+          	var directives []string
+          	for _, line := range strings.Split(string(src), "\n") {
+          		trimmed := strings.TrimSpace(line)
+          		if strings.HasPrefix(trimmed, "package ") {
+          			break
+          		}
+          		if strings.HasPrefix(trimmed, "//go:build ") || strings.HasPrefix(trimmed, "// +build ") {
+          			directives = append(directives, trimmed)
+          		}
+          	}
+          	if len(directives) == 0 {
+          		return ""
+          	}
+          	return strings.Join(directives, "\n") + "\n\n"
+          }
+
           func parseRejectBody(fset *token.FileSet) ([]ast.Stmt, error) {
           	f, err := parser.ParseFile(fset, "reject_stub.go", rejectBodySrc, 0)
           	if err != nil {
           		return nil, err
           	}
-          	fn := f.Decls[0].(*ast.FuncDecl)
-          	return fn.Body.List, nil
+          	return f.Decls[0].(*ast.FuncDecl).Body.List, nil
           }
 
           func isBannedImport(impPath string) bool {
@@ -154,6 +202,30 @@ jobs:
           	return false
           }
 
+          func resolveLocalPkgName(repoDir, impPath string) (string, bool) {
+          	const modPrefix = "github.com/metacubex/mihomo/"
+          	if !strings.HasPrefix(impPath, modPrefix) {
+          		return "", false
+          	}
+          	rel := strings.TrimPrefix(impPath, modPrefix)
+          	dir := filepath.Join(repoDir, filepath.FromSlash(rel))
+          	entries, err := os.ReadDir(dir)
+          	if err != nil {
+          		return "", false
+          	}
+          	fset := token.NewFileSet()
+          	for _, e := range entries {
+          		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+          			continue
+          		}
+          		f, err := parser.ParseFile(fset, filepath.Join(dir, e.Name()), nil, parser.PackageClauseOnly)
+          		if err == nil && f.Name != nil {
+          			return f.Name.Name, true
+          		}
+          	}
+          	return "", false
+          }
+
           func derivePkgName(impPath string) string {
           	parts := strings.Split(impPath, "/")
           	last := parts[len(parts)-1]
@@ -163,7 +235,39 @@ jobs:
           	return dotVerRe.ReplaceAllString(last, "")
           }
 
-          func pruneUnusedImports(file *ast.File) {
+          func isImportUsed(repoDir, impPath string, used map[string]bool) bool {
+          	if localName, ok := resolveLocalPkgName(repoDir, impPath); ok {
+          		return used[localName]
+          	}
+          	pkgName := derivePkgName(impPath)
+          	if !strings.Contains(pkgName, "-") {
+          		return used[pkgName]
+          	}
+          	if used[strings.ReplaceAll(pkgName, "-", "")] {
+          		return true
+          	}
+          	for _, part := range strings.Split(pkgName, "-") {
+          		if part == "" || part == "go" || part == "golang" || part == "client" || part == "sing" {
+          			continue
+          		}
+          		if used[part] {
+          			return true
+          		}
+          	}
+          	return false
+          }
+
+          func effectiveBindingName(repoDir string, is *ast.ImportSpec, impPath string) string {
+          	if is.Name != nil {
+          		return is.Name.Name
+          	}
+          	if localName, ok := resolveLocalPkgName(repoDir, impPath); ok {
+          		return localName
+          	}
+          	return derivePkgName(impPath)
+          }
+
+          func pruneUnusedImports(repoDir string, file *ast.File, dropBlank bool) {
           	used := make(map[string]bool)
           	for _, decl := range file.Decls {
           		if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.IMPORT {
@@ -179,6 +283,7 @@ jobs:
           		})
           	}
 
+          	seenBinding := make(map[string]bool)
           	keptDecls := make([]ast.Decl, 0, len(file.Decls))
           	for _, decl := range file.Decls {
           		gd, ok := decl.(*ast.GenDecl)
@@ -193,16 +298,28 @@ jobs:
           			if isBannedImport(impPath) {
           				continue
           			}
+          			keep := false
           			if is.Name != nil {
-          				if is.Name.Name == "_" || is.Name.Name == "." || used[is.Name.Name] {
-          					keptSpecs = append(keptSpecs, spec)
+          				if is.Name.Name == "_" {
+          					keep = !dropBlank || impPath == "embed"
+          				} else if is.Name.Name == "." || used[is.Name.Name] {
+          					keep = true
           				}
+          			} else {
+          				keep = isImportUsed(repoDir, impPath, used)
+          			}
+          			if !keep {
           				continue
           			}
-          			pkgName := derivePkgName(impPath)
-          			if strings.Contains(pkgName, "-") || used[pkgName] {
-          				keptSpecs = append(keptSpecs, spec)
+          			bind := effectiveBindingName(repoDir, is, impPath)
+          			if bind != "_" && bind != "." {
+          				key := bind + "|" + impPath
+          				if seenBinding[key] {
+          					continue
+          				}
+          				seenBinding[key] = true
           			}
+          			keptSpecs = append(keptSpecs, spec)
           		}
           		if len(keptSpecs) > 0 {
           			gd.Specs = keptSpecs
@@ -212,9 +329,15 @@ jobs:
           	file.Decls = keptDecls
           }
 
-          func rewriteSwitchFile(path, mode string) ([]string, error) {
+          func rewriteSwitchFile(repoDir, path string, targets map[string]bool, mode string) ([]string, error) {
+          	raw, err := os.ReadFile(path)
+          	if err != nil {
+          		return nil, err
+          	}
+          	directives := extractBuildDirectives(raw)
+
           	fset := token.NewFileSet()
-          	file, err := parser.ParseFile(fset, path, nil, 0)
+          	file, err := parser.ParseFile(fset, path, raw, 0)
           	if err != nil {
           		return nil, err
           	}
@@ -239,8 +362,7 @@ jobs:
           				continue
           			}
 
-          			var keepExprs []ast.Expr
-          			var hitExprs []ast.Expr
+          			var keepExprs, hitExprs []ast.Expr
           			for _, expr := range cc.List {
           				if bl, ok := expr.(*ast.BasicLit); ok && bl.Kind == token.STRING {
           					if val, err := strconv.Unquote(bl.Value); err == nil && targets[strings.ToLower(val)] {
@@ -266,10 +388,7 @@ jobs:
           						parseErr = err
           						return false
           					}
-          					newList = append(newList, &ast.CaseClause{
-          						List: hitExprs,
-          						Body: body,
-          					})
+          					newList = append(newList, &ast.CaseClause{List: hitExprs, Body: body})
           				}
           			} else if mode == "reject" {
           				body, err := parseRejectBody(fset)
@@ -292,13 +411,13 @@ jobs:
           		return nil, nil
           	}
 
-          	pruneUnusedImports(file)
+          	pruneUnusedImports(repoDir, file, false)
 
           	var buf bytes.Buffer
           	if err := format.Node(&buf, fset, file); err != nil {
           		return nil, err
           	}
-          	formatted, err := format.Source(buf.Bytes())
+          	formatted, err := format.Source([]byte(directives + buf.String()))
           	if err != nil {
           		return nil, err
           	}
@@ -308,7 +427,301 @@ jobs:
           	return matched, nil
           }
 
-          func matchesTargetFile(filename string) bool {
+          func formatFuncSignature(fset *token.FileSet, fn *ast.FuncDecl) string {
+          	declOnly := &ast.FuncDecl{
+          		Recv: fn.Recv,
+          		Name: fn.Name,
+          		Type: fn.Type,
+          	}
+          	var buf bytes.Buffer
+          	if err := format.Node(&buf, fset, declOnly); err != nil {
+          		return fn.Name.Name
+          	}
+          	return strings.TrimSpace(buf.String())
+          }
+
+          func hasSelector(expr ast.Expr) bool {
+          	found := false
+          	ast.Inspect(expr, func(n ast.Node) bool {
+          		if _, ok := n.(*ast.SelectorExpr); ok {
+          			found = true
+          			return false
+          		}
+          		return true
+          	})
+          	return found
+          }
+
+          // 安全护栏：所有被桩化的导出函数必须无返回值、末尾返回 error，或仅返回基础标量类型
+          func makeGuardedStubBody(fset *token.FileSet, fn *ast.FuncDecl, label string) (*ast.BlockStmt, bool, error) {
+          	if fn.Recv == nil && fn.Name.Name == "init" {
+          		return &ast.BlockStmt{}, false, nil
+          	}
+          	if fn.Type.Results == nil || len(fn.Type.Results.List) == 0 {
+          		return &ast.BlockStmt{}, false, nil
+          	}
+
+          	var retTypes []ast.Expr
+          	for _, field := range fn.Type.Results.List {
+          		cnt := len(field.Names)
+          		if cnt == 0 {
+          			cnt = 1
+          		}
+          		for k := 0; k < cnt; k++ {
+          			retTypes = append(retTypes, field.Type)
+          		}
+          	}
+
+          	lastIdx := len(retTypes) - 1
+          	lastIsErr := false
+          	if id, ok := retTypes[lastIdx].(*ast.Ident); ok && id.Name == "error" {
+          		lastIsErr = true
+          	}
+
+          	if !lastIsErr && ast.IsExported(fn.Name.Name) {
+          		for _, rt := range retTypes {
+          			id, ok := rt.(*ast.Ident)
+          			if !ok || !safeScalarTypes[id.Name] {
+          				return nil, false, fmt.Errorf(
+          					"安全护栏拦截: %s 中的导出函数 `%s` 不返回 error 且包含非标量返回值，拒绝盲目桩化以免引发运行时空指针 panic",
+          					label, formatFuncSignature(fset, fn),
+          				)
+          			}
+          		}
+          	}
+
+          	zeroCount := len(retTypes)
+          	if lastIsErr {
+          		zeroCount--
+          	}
+
+          	stmts := make([]ast.Stmt, 0, zeroCount+1)
+          	retExprs := make([]ast.Expr, 0, len(retTypes))
+          	for i := 0; i < zeroCount; i++ {
+          		varName := fmt.Sprintf("_prunedRet%d", i)
+          		stmts = append(stmts, &ast.DeclStmt{
+          			Decl: &ast.GenDecl{
+          				Tok: token.VAR,
+          				Specs: []ast.Spec{
+          					&ast.ValueSpec{
+          						Names: []*ast.Ident{ast.NewIdent(varName)},
+          						Type:  retTypes[i],
+          					},
+          				},
+          			},
+          		})
+          		retExprs = append(retExprs, ast.NewIdent(varName))
+          	}
+
+          	if lastIsErr {
+          		retExprs = append(retExprs, &ast.CallExpr{
+          			Fun: &ast.SelectorExpr{
+          				X:   ast.NewIdent("prunedErrors"),
+          				Sel: ast.NewIdent("New"),
+          			},
+          			Args: []ast.Expr{
+          				&ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(label + " support pruned")},
+          			},
+          		})
+          	}
+
+          	stmts = append(stmts, &ast.ReturnStmt{Results: retExprs})
+          	return &ast.BlockStmt{List: stmts}, lastIsErr, nil
+          }
+
+          func stubTransportJLS(repoDir string) error {
+          	absDir := filepath.Join(repoDir, "transport", "jls")
+          	entries, err := os.ReadDir(absDir)
+          	if err != nil {
+          		return fmt.Errorf("read transport/jls: %w", err)
+          	}
+
+          	var paths []string
+          	for _, e := range entries {
+          		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+          			continue
+          		}
+          		paths = append(paths, filepath.Join(absDir, e.Name()))
+          	}
+          	sort.Strings(paths)
+
+          	fset := token.NewFileSet()
+          	parsed := make([]*ast.File, len(paths))
+          	raws := make([][]byte, len(paths))
+          	for i, p := range paths {
+          		b, err := os.ReadFile(p)
+          		if err != nil {
+          			return err
+          		}
+          		f, err := parser.ParseFile(fset, p, b, 0)
+          		if err != nil {
+          			return fmt.Errorf("parse %s: %w", p, err)
+          		}
+          		raws[i] = b
+          		parsed[i] = f
+          	}
+
+          	exportedRefIdents := make(map[string]bool)
+          	for _, f := range parsed {
+          		for _, decl := range f.Decls {
+          			gd, ok := decl.(*ast.GenDecl)
+          			if !ok || (gd.Tok != token.VAR && gd.Tok != token.CONST) {
+          				continue
+          			}
+          			for _, spec := range gd.Specs {
+          				vs := spec.(*ast.ValueSpec)
+          				hasExported := false
+          				for _, n := range vs.Names {
+          					if ast.IsExported(n.Name) {
+          						hasExported = true
+          						break
+          					}
+          				}
+          				if !hasExported {
+          					continue
+          				}
+          				for _, v := range vs.Values {
+          					ast.Inspect(v, func(node ast.Node) bool {
+          						if id, ok := node.(*ast.Ident); ok {
+          							exportedRefIdents[id.Name] = true
+          						}
+          						return true
+          					})
+          				}
+          			}
+          		}
+          	}
+
+          	fmt.Println("开始护栏桩化 transport/jls（清除 jls-tls）:")
+          	for i, f := range parsed {
+          		for _, imp := range f.Imports {
+          			if p, err := strconv.Unquote(imp.Path.Value); err == nil && p == "github.com/metacubex/jls-tls" {
+          				imp.Path.Value = `"github.com/metacubex/tls"`
+          			}
+          		}
+
+          		needErrors := false
+          		newDecls := make([]ast.Decl, 0, len(f.Decls))
+          		for _, decl := range f.Decls {
+          			switch d := decl.(type) {
+          			case *ast.FuncDecl:
+          				if d.Body == nil {
+          					newDecls = append(newDecls, d)
+          					continue
+          				}
+          				if d.Recv != nil {
+          					if !ast.IsExported(d.Name.Name) {
+          						continue
+          					}
+          				} else if d.Name.Name != "init" && !ast.IsExported(d.Name.Name) && !exportedRefIdents[d.Name.Name] {
+          					continue
+          				}
+          				if ast.IsExported(d.Name.Name) {
+          					fmt.Printf("  [transport/jls stub] %s\n", formatFuncSignature(fset, d))
+          				}
+          				body, usedErr, err := makeGuardedStubBody(fset, d, "transport/jls")
+          				if err != nil {
+          					return err
+          				}
+          				d.Body = body
+          				if usedErr {
+          					needErrors = true
+          				}
+          				newDecls = append(newDecls, d)
+
+          			case *ast.GenDecl:
+          				if d.Tok == token.TYPE {
+          					for _, spec := range d.Specs {
+          						ts := spec.(*ast.TypeSpec)
+          						st, ok := ts.Type.(*ast.StructType)
+          						if !ok || st.Fields == nil {
+          							continue
+          						}
+          						for _, field := range st.Fields.List {
+          							if len(field.Names) == 0 {
+          								continue
+          							}
+          							allUnexported := true
+          							for _, n := range field.Names {
+          								if ast.IsExported(n.Name) {
+          									allUnexported = false
+          									break
+          								}
+          							}
+          							if allUnexported && hasSelector(field.Type) {
+          								field.Type = ast.NewIdent("any")
+          							}
+          						}
+          					}
+          					newDecls = append(newDecls, d)
+          				} else if d.Tok == token.VAR {
+          					keptSpecs := make([]ast.Spec, 0, len(d.Specs))
+          					for _, spec := range d.Specs {
+          						vs := spec.(*ast.ValueSpec)
+          						if len(vs.Names) == 1 && vs.Names[0].Name == "_" {
+          							if id, ok := vs.Type.(*ast.Ident); ok && !ast.IsExported(id.Name) {
+          								continue
+          							}
+          							keptSpecs = append(keptSpecs, vs)
+          							continue
+          						}
+          						keep := false
+          						for _, n := range vs.Names {
+          							if ast.IsExported(n.Name) || exportedRefIdents[n.Name] {
+          								keep = true
+          								break
+          							}
+          						}
+          						if keep {
+          							keptSpecs = append(keptSpecs, vs)
+          						}
+          					}
+          					if len(keptSpecs) > 0 {
+          						d.Specs = keptSpecs
+          						newDecls = append(newDecls, d)
+          					}
+          				} else {
+          					newDecls = append(newDecls, d)
+          				}
+
+          			default:
+          				newDecls = append(newDecls, decl)
+          			}
+          		}
+          		f.Decls = newDecls
+
+          		if needErrors {
+          			impDecl := &ast.GenDecl{
+          				Tok: token.IMPORT,
+          				Specs: []ast.Spec{
+          					&ast.ImportSpec{
+          						Name: ast.NewIdent("prunedErrors"),
+          						Path: &ast.BasicLit{Kind: token.STRING, Value: `"errors"`},
+          					},
+          				},
+          			}
+          			f.Decls = append([]ast.Decl{impDecl}, f.Decls...)
+          		}
+
+          		pruneUnusedImports(repoDir, f, true)
+
+          		directives := extractBuildDirectives(raws[i])
+          		var buf bytes.Buffer
+          		if err := format.Node(&buf, fset, f); err != nil {
+          			return fmt.Errorf("format %s: %w", paths[i], err)
+          		}
+          		formatted, err := format.Source([]byte(directives + buf.String()))
+          		if err != nil {
+          			return fmt.Errorf("gofmt %s: %w", paths[i], err)
+          		}
+          		if err := os.WriteFile(paths[i], formatted, 0o644); err != nil {
+          			return err
+          		}
+          	}
+          	return nil
+          }
+
+          func matchesTargetFile(filename string, targets map[string]bool) bool {
           	if !strings.HasSuffix(filename, ".go") || strings.HasSuffix(filename, "_test.go") {
           		return false
           	}
@@ -322,6 +735,185 @@ jobs:
           		}
           	}
           	return false
+          }
+
+          // 不动点引用分析：仅删除全仓库（含同包其他文件）零引用的 listener/inbound/*.go 文件，杜绝误删与编译风险
+          func removeUnreferencedInboundFiles(repoDir string) ([]string, []string, error) {
+          	inboundDir := filepath.Join(repoDir, "listener", "inbound")
+          	entries, err := os.ReadDir(inboundDir)
+          	if err != nil {
+          		return nil, nil, nil
+          	}
+
+          	candidates := make(map[string]bool)
+          	candDecls := make(map[string]map[string]bool)
+          	candExported := make(map[string]map[string]bool)
+
+          	fset := token.NewFileSet()
+          	for _, e := range entries {
+          		if e.IsDir() || !matchesTargetFile(e.Name(), inboundTargets) {
+          			continue
+          		}
+          		full := filepath.Clean(filepath.Join(inboundDir, e.Name()))
+          		f, err := parser.ParseFile(fset, full, nil, 0)
+          		if err != nil {
+          			return nil, nil, fmt.Errorf("parse %s: %w", full, err)
+          		}
+          		allNames := make(map[string]bool)
+          		expNames := make(map[string]bool)
+          		for _, decl := range f.Decls {
+          			switch d := decl.(type) {
+          			case *ast.FuncDecl:
+          				if d.Recv == nil && d.Name.Name != "_" && d.Name.Name != "init" {
+          					allNames[d.Name.Name] = true
+          					if ast.IsExported(d.Name.Name) {
+          						expNames[d.Name.Name] = true
+          					}
+          				}
+          			case *ast.GenDecl:
+          				for _, spec := range d.Specs {
+          					switch s := spec.(type) {
+          					case *ast.TypeSpec:
+          						if s.Name.Name != "_" {
+          							allNames[s.Name.Name] = true
+          							if ast.IsExported(s.Name.Name) {
+          								expNames[s.Name.Name] = true
+          							}
+          						}
+          					case *ast.ValueSpec:
+          						for _, n := range s.Names {
+          							if n.Name != "_" {
+          								allNames[n.Name] = true
+          								if ast.IsExported(n.Name) {
+          									expNames[n.Name] = true
+          								}
+          							}
+          						}
+          					}
+          				}
+          			}
+          		}
+          		candidates[full] = true
+          		candDecls[full] = allNames
+          		candExported[full] = expNames
+          	}
+
+          	// 预扫描全仓库非测试 .go 文件中对 listener/inbound 的引用
+          	type fileRef struct {
+          		inSamePkg bool
+          		idents    map[string]bool
+          		selectors map[string]bool
+          	}
+          	refs := make(map[string]fileRef)
+          	const inboundImport = "github.com/metacubex/mihomo/listener/inbound"
+
+          	err = filepath.WalkDir(repoDir, func(path string, d fs.DirEntry, walkErr error) error {
+          		if walkErr != nil {
+          			return walkErr
+          		}
+          		if d.IsDir() {
+          			if d.Name() == ".git" {
+          				return filepath.SkipDir
+          			}
+          			return nil
+          		}
+          		if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+          			return nil
+          		}
+          		clean := filepath.Clean(path)
+          		samePkg := filepath.Clean(filepath.Dir(clean)) == filepath.Clean(inboundDir)
+
+          		f, err := parser.ParseFile(fset, clean, nil, 0)
+          		if err != nil {
+          			return nil
+          		}
+          		importsInbound := false
+          		if !samePkg {
+          			for _, imp := range f.Imports {
+          				if p, err := strconv.Unquote(imp.Path.Value); err == nil && p == inboundImport {
+          					importsInbound = true
+          					break
+          				}
+          			}
+          			if !importsInbound {
+          				return nil
+          			}
+          		}
+
+          		fr := fileRef{
+          			inSamePkg: samePkg,
+          			idents:    make(map[string]bool),
+          			selectors: make(map[string]bool),
+          		}
+          		ast.Inspect(f, func(n ast.Node) bool {
+          			if samePkg {
+          				if id, ok := n.(*ast.Ident); ok {
+          					fr.idents[id.Name] = true
+          				}
+          			} else if sel, ok := n.(*ast.SelectorExpr); ok {
+          				fr.selectors[sel.Sel.Name] = true
+          			}
+          			return true
+          		})
+          		refs[clean] = fr
+          		return nil
+          	})
+          	if err != nil {
+          		return nil, nil, err
+          	}
+
+          	// 不动点收敛：若某候选文件被任意保留文件引用，则保留它并重新检查
+          	var skipped []string
+          	for {
+          		changed := false
+          		for cand := range candidates {
+          			referenced := false
+          			for otherPath, fr := range refs {
+          				if candidates[otherPath] {
+          					continue
+          				}
+          				if fr.inSamePkg {
+          					for name := range candDecls[cand] {
+          						if fr.idents[name] {
+          							referenced = true
+          							break
+          						}
+          					}
+          				} else {
+          					for name := range candExported[cand] {
+          						if fr.selectors[name] {
+          							referenced = true
+          							break
+          						}
+          					}
+          				}
+          				if referenced {
+          					break
+          				}
+          			}
+          			if referenced {
+          				delete(candidates, cand)
+          				rel, _ := filepath.Rel(repoDir, cand)
+          				skipped = append(skipped, rel)
+          				changed = true
+          			}
+          		}
+          		if !changed {
+          			break
+          		}
+          	}
+
+          	var removed []string
+          	for cand := range candidates {
+          		if err := os.Remove(cand); err != nil {
+          			return nil, nil, err
+          		}
+          		rel, _ := filepath.Rel(repoDir, cand)
+          		removed = append(removed, rel)
+          	}
+          	sort.Strings(removed)
+          	sort.Strings(skipped)
+          	return removed, skipped, nil
           }
 
           func uniqueSorted(items []string) []string {
@@ -344,72 +936,75 @@ jobs:
           	}
           	repoDir := os.Args[1]
 
-          	// 1. 重写 adapter/parser.go：将已裁剪出站协议重定向至原生命名 Reject
+          	// 1. 重写 adapter/parser.go：将已裁剪出站协议重定向至干净的命名 Reject
           	parserPath := filepath.Join(repoDir, "adapter", "parser.go")
-          	outbounds, err := rewriteSwitchFile(parserPath, "reject")
+          	outbounds, err := rewriteSwitchFile(repoDir, parserPath, outboundTargets, "reject")
           	if err != nil {
           		fmt.Fprintf(os.Stderr, "rewrite %s failed: %v\n", parserPath, err)
           		os.Exit(1)
           	}
           	outbounds = uniqueSorted(outbounds)
           	if len(outbounds) == 0 {
-          		fmt.Fprintln(os.Stderr, "ERROR: adapter/parser.go 未匹配到任何目标协议分支")
+          		fmt.Fprintln(os.Stderr, "ERROR: adapter/parser.go 未匹配到任何目标出站协议分支")
           		os.Exit(1)
           	}
           	fmt.Println("已重定向出站协议:", outbounds)
 
-          	// 2. 清理 listener/ 下对应的入站解析分支（如 mieru、shadowquic）
-          	var inboundLogs []string
-          	listenerRoot := filepath.Join(repoDir, "listener")
-          	err = filepath.WalkDir(listenerRoot, func(path string, d fs.DirEntry, walkErr error) error {
-          		if walkErr != nil {
-          			return walkErr
-          		}
-          		if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
-          			return nil
-          		}
-          		hits, err := rewriteSwitchFile(path, "delete")
-          		if err != nil {
-          			return fmt.Errorf("rewrite %s: %w", path, err)
-          		}
-          		if len(hits) > 0 {
-          			rel, _ := filepath.Rel(repoDir, path)
-          			inboundLogs = append(inboundLogs, fmt.Sprintf("%s:%v", rel, uniqueSorted(hits)))
-          		}
-          		return nil
-          	})
+          	// 2. 移除 adapter/outbound 中第一梯队实现文件
+          	var removedOutbounds []string
+          	outboundDir := filepath.Join(repoDir, "adapter", "outbound")
+          	entries, err := os.ReadDir(outboundDir)
           	if err != nil {
-          		fmt.Fprintf(os.Stderr, "prune listener failed: %v\n", err)
+          		fmt.Fprintf(os.Stderr, "read %s failed: %v\n", outboundDir, err)
           		os.Exit(1)
           	}
-          	fmt.Println("已清理入站分支:", inboundLogs)
-
-          	// 3. 严格按目标协议文件名移除 adapter/outbound 与 listener/inbound 下的实现文件
-          	var removedFiles []string
-          	for _, sub := range []string{"adapter/outbound", "listener/inbound"} {
-          		dir := filepath.Join(repoDir, sub)
-          		entries, err := os.ReadDir(dir)
-          		if err != nil {
+          	for _, e := range entries {
+          		if e.IsDir() || !matchesTargetFile(e.Name(), outboundTargets) {
           			continue
           		}
-          		for _, entry := range entries {
-          			if entry.IsDir() || !matchesTargetFile(entry.Name()) {
-          				continue
-          			}
-          			full := filepath.Join(dir, entry.Name())
-          			if err := os.Remove(full); err != nil {
-          				fmt.Fprintf(os.Stderr, "remove %s failed: %v\n", full, err)
-          				os.Exit(1)
-          			}
-          			removedFiles = append(removedFiles, filepath.Join(sub, entry.Name()))
+          		full := filepath.Join(outboundDir, e.Name())
+          		if err := os.Remove(full); err != nil {
+          			fmt.Fprintf(os.Stderr, "remove %s failed: %v\n", full, err)
+          			os.Exit(1)
           		}
+          		removedOutbounds = append(removedOutbounds, filepath.Join("adapter/outbound", e.Name()))
           	}
-          	sort.Strings(removedFiles)
-          	if len(removedFiles) == 0 {
-          		fmt.Fprintln(os.Stderr, "ERROR: 未移除任何协议实现文件")
+          	sort.Strings(removedOutbounds)
+          	if len(removedOutbounds) == 0 {
+          		fmt.Fprintln(os.Stderr, "ERROR: 未移除任何出站实现文件")
           		os.Exit(1)
           	}
-          	fmt.Println("已移除实现文件:", removedFiles)
+          	fmt.Println("已移除出站实现文件:", removedOutbounds)
+
+          	// 3. 安全裁剪 listener/parse.go 中纯服务端协议分支，并仅移除零引用的 listener/inbound/*.go（不桩化 listener/* 子包）
+          	listenerParse := filepath.Join(repoDir, "listener", "parse.go")
+          	inbounds, err := rewriteSwitchFile(repoDir, listenerParse, inboundTargets, "delete")
+          	if err != nil {
+          		fmt.Fprintf(os.Stderr, "rewrite %s failed: %v\n", listenerParse, err)
+          		os.Exit(1)
+          	}
+          	inbounds = uniqueSorted(inbounds)
+          	if len(inbounds) == 0 {
+          		fmt.Fprintln(os.Stderr, "ERROR: listener/parse.go 未匹配到任何服务端入站分支")
+          		os.Exit(1)
+          	}
+          	fmt.Println("已移除服务端入站分支:", inbounds)
+
+          	removedInbounds, skippedInbounds, err := removeUnreferencedInboundFiles(repoDir)
+          	if err != nil {
+          		fmt.Fprintf(os.Stderr, "remove unreferenced inbound files failed: %v\n", err)
+          		os.Exit(1)
+          	}
+          	fmt.Println("已安全移除零引用入站文件:", removedInbounds)
+          	if len(skippedInbounds) > 0 {
+          		fmt.Println("仍被外部引用而保留的入站文件:", skippedInbounds)
+          	}
+
+          	// 4. 带导出签名安全护栏地桩化 transport/jls，彻底消除 jls-tls
+          	if err := stubTransportJLS(repoDir); err != nil {
+          		fmt.Fprintf(os.Stderr, "%v\n", err)
+          		os.Exit(1)
+          	}
           }
           EOF
 
@@ -435,7 +1030,14 @@ jobs:
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
           "${HOME}/.local/bin/upx" --version
 
-      - name: Build, UPX and Package
+      - name: Install QEMU for ARM64 Verification
+        if: matrix.goos == 'linux' && matrix.goarch == 'arm64'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user
+
+      - name: Build, UPX, Smoke Test and Package
         env:
           CGO_ENABLED: 0
           GOOS: ${{ matrix.goos }}
@@ -456,7 +1058,7 @@ jobs:
           echo "Go 版本: $(go version)"
           echo "正在编译架构: ${ARCH_SUFFIX}"
 
-          # 2. 核验第一梯队重型依赖是否已彻底脱离依赖图
+          # 2. 核验第一梯队及 jls-tls 是否已彻底脱离依赖图
           BANNED_RE='jls-quic-go|jls-tls|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|mipstack|enfein/mieru|metacubex/ssh'
           REMAINING=$(go list -deps . | grep -E "${BANNED_RE}" || true)
           if [ -n "${REMAINING}" ]; then
@@ -464,10 +1066,10 @@ jobs:
             echo "${REMAINING}"
             go list -deps -f '{{.ImportPath}} -> {{.Imports}}' . | grep -E "${BANNED_RE}" || true
           else
-            echo "依赖核验通过：已彻底剔除全部第一梯队重型依赖。"
+            echo "依赖核验通过：已彻底剔除全部第一梯队重型依赖与 jls-tls。"
           fi
 
-          # 3. 编译二进制文件（Go 1.22 + 默认内联性能 + 不含 with_gvisor + 第一梯队已裁剪）
+          # 3. 编译二进制文件（Go 1.22 + 默认内联性能 + 不含 with_gvisor + 方案 A 裁剪）
           go build -trimpath \
             -ldflags="-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=${MIHOMO_VERSION}" \
             -o clash.raw .
@@ -493,12 +1095,123 @@ jobs:
           rm -f clash.raw
           upx -t clash
 
-          # 原生架构直接验证加壳后可执行
-          if [ "${GOOS}" = "linux" ] && [ "${GOARCH}" = "amd64" ]; then
-            ./clash -v
+          # 5. 运行时冒烟测试（amd64 实跑 API 与热重载；arm64 通过 QEMU 验证加壳解压与配置加载）
+          if [ "${GOOS}" = "linux" ] && { [ "${GOARCH}" = "amd64" ] || [ "${GOARCH}" = "arm64" ]; }; then
+            SMOKE_DIR="$(mktemp -d)"
+            CLASH_PID=""
+            cleanup_smoke() {
+              if [ -n "${CLASH_PID}" ] && kill -0 "${CLASH_PID}" 2>/dev/null; then
+                kill -TERM "${CLASH_PID}" 2>/dev/null || true
+                wait "${CLASH_PID}" 2>/dev/null || true
+              fi
+              rm -rf "${SMOKE_DIR}"
+            }
+            trap cleanup_smoke EXIT
+
+            cat <<'EOF' > "${SMOKE_DIR}/config.yaml"
+          mixed-port: 17890
+          allow-lan: false
+          mode: rule
+          log-level: info
+          external-controller: 127.0.0.1:19090
+          geodata-mode: false
+          dns:
+            enable: false
+          tun:
+            enable: false
+            stack: system
+          proxies:
+            - { name: test-ss, type: ss, server: 127.0.0.1, port: 443, cipher: aes-128-gcm, password: testpassword }
+            - { name: test-vless, type: vless, server: 127.0.0.1, port: 443, uuid: 00000000-0000-0000-0000-000000000000, tls: true, network: tcp }
+            - { name: test-trojan, type: trojan, server: 127.0.0.1, port: 443, password: testpassword }
+            - { name: test-vmess, type: vmess, server: 127.0.0.1, port: 443, uuid: 00000000-0000-0000-0000-000000000000, alterId: 0, cipher: auto }
+            - { name: test-hy2, type: hysteria2, server: 127.0.0.1, port: 443, password: testpassword }
+            - { name: test-anytls, type: anytls, server: 127.0.0.1, port: 443, password: testpassword }
+            - { name: pruned-wg, type: wireguard, server: 127.0.0.1, port: 51820, ip: 10.0.0.2, private-key: dummy, public-key: dummy, dialer-proxy: test-ss }
+            - { name: pruned-masque, type: masque, server: 127.0.0.1, port: 443, private-key: dummy, public-key: dummy, ip: 10.0.0.2 }
+            - { name: pruned-mieru, type: mieru, server: 127.0.0.1, port: 443, transport: TCP, username: u, password: p }
+            - { name: pruned-sq, type: shadowquic, server: 127.0.0.1, port: 443, username: u, password: p }
+            - { name: pruned-zt, type: zerotier, network: 0123456789abcdef }
+            - { name: pruned-ssh, type: ssh, server: 127.0.0.1, port: 22, username: root, password: p }
+            - { name: pruned-ovpn, type: openvpn, server: 127.0.0.1, port: 1194 }
+          proxy-groups:
+            - name: PROXY
+              type: select
+              proxies: [test-ss, test-vless, test-trojan, test-vmess, test-hy2, test-anytls, pruned-wg, DIRECT]
+            - name: AUTO
+              type: url-test
+              url: http://127.0.0.1:19090/version
+              interval: 300
+              proxies: [test-vless, test-hy2, pruned-mieru]
+          rules:
+            - MATCH,PROXY
+          EOF
+
+            if [ "${GOARCH}" = "amd64" ]; then
+              echo "=== 执行 amd64 加壳运行时与热重载冒烟测试 ==="
+              ./clash -v
+              ./clash -t -d "${SMOKE_DIR}" -f "${SMOKE_DIR}/config.yaml"
+
+              ./clash -d "${SMOKE_DIR}" -f "${SMOKE_DIR}/config.yaml" > "${SMOKE_DIR}/clash.log" 2>&1 &
+              CLASH_PID=$!
+
+              READY=0
+              for _ in $(seq 1 30); do
+                if curl -fsS http://127.0.0.1:19090/version > "${SMOKE_DIR}/version.json" 2>/dev/null; then
+                  READY=1
+                  break
+                fi
+                sleep 0.5
+              done
+              if [ "${READY}" -ne 1 ]; then
+                echo "ERROR: Mihomo 冒烟启动超时，日志如下:"
+                cat "${SMOKE_DIR}/clash.log"
+                exit 1
+              fi
+
+              echo "API /version: $(cat "${SMOKE_DIR}/version.json")"
+              grep -q "${MIHOMO_VERSION}" "${SMOKE_DIR}/version.json"
+
+              curl -fsS http://127.0.0.1:19090/proxies > "${SMOKE_DIR}/proxies.json"
+              python3 - "${SMOKE_DIR}/proxies.json" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))["proxies"]
+          retained = ["test-ss", "test-vless", "test-trojan", "test-vmess", "test-hy2", "test-anytls"]
+          pruned = ["pruned-wg", "pruned-masque", "pruned-mieru", "pruned-sq", "pruned-zt", "pruned-ssh", "pruned-ovpn"]
+          for name in retained:
+              assert name in data, f"缺失保留节点: {name}"
+              assert data[name]["type"] != "Reject", f"保留节点被误裁为 Reject: {name}"
+          for name in pruned:
+              assert name in data, f"缺失已裁剪占位节点: {name}"
+              assert data[name]["type"] == "Reject", f"已裁剪节点未映射为 Reject: {name} -> {data[name]['type']}"
+          print("API /proxies 校验通过：6 个保留协议正常，7 个已裁剪协议均按原名映射为 Reject。")
+          PY
+
+              curl -fsS -X PUT "http://127.0.0.1:19090/configs?force=true" \
+                -H "Content-Type: application/json" \
+                -d "{\"path\":\"${SMOKE_DIR}/config.yaml\"}"
+              curl -fsS -X DELETE "http://127.0.0.1:19090/connections"
+
+              kill -TERM "${CLASH_PID}"
+              wait "${CLASH_PID}" || true
+              CLASH_PID=""
+
+              if grep -iE 'panic:|fatal error:' "${SMOKE_DIR}/clash.log"; then
+                echo "ERROR: 冒烟日志检测到 panic/fatal"
+                cat "${SMOKE_DIR}/clash.log"
+                exit 1
+              fi
+              echo "amd64 冒烟测试全部通过（含热重载与连接清理，零 panic）。"
+            else
+              echo "=== 执行 arm64 QEMU 加壳解压与配置加载验证 ==="
+              QEMU_BIN="$(command -v qemu-aarch64 || command -v qemu-aarch64-static)"
+              "${QEMU_BIN}" ./clash -v
+              "${QEMU_BIN}" ./clash -t -d "${SMOKE_DIR}" -f "${SMOKE_DIR}/config.yaml"
+              echo "arm64 QEMU 验证通过。"
+            fi
           fi
 
-          # 5. ustar 兼容格式 + 最高级别确定性 gzip 打包为 tar.gz
+          # 6. ustar 兼容格式 + 最高级别确定性 gzip 打包为 tar.gz
           TAR_NAME="clash-${ARCH_SUFFIX}.tar.gz"
           tar --format=ustar --owner=0 --group=0 --numeric-owner --mode='0755' --mtime='@0' -cf - clash | gzip -9n > "${TAR_NAME}"
 
@@ -561,6 +1274,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "No changes to commit"
           else
-            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (Go 1.22 + UPX 5.3.1 + Tier1-Pruned)"
+            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (Go 1.22 + UPX 5.3.1 + OptionA-Pruned)"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
