@@ -452,7 +452,22 @@ jobs:
           	return found
           }
 
-          // 安全护栏：所有被桩化的导出函数必须无返回值、末尾返回 error，或仅返回基础标量类型
+          func isUnexportedRecv(fn *ast.FuncDecl) bool {
+          	if fn.Recv == nil || len(fn.Recv.List) == 0 {
+          		return false
+          	}
+          	t := fn.Recv.List[0].Type
+          	if star, ok := t.(*ast.StarExpr); ok {
+          		t = star.X
+          	}
+          	if id, ok := t.(*ast.Ident); ok {
+          		return !ast.IsExported(id.Name)
+          	}
+          	return false
+          }
+
+          // 安全护栏：顶层导出函数或导出类型上的方法必须无返回值、末尾返回 error，或仅返回基础标量类型；
+          // 非导出内部类型上的方法（如 *handshakeRecorderConn.Upstream()）可安全放行。
           func makeGuardedStubBody(fset *token.FileSet, fn *ast.FuncDecl, label string) (*ast.BlockStmt, bool, error) {
           	if fn.Recv == nil && fn.Name.Name == "init" {
           		return &ast.BlockStmt{}, false, nil
@@ -478,7 +493,7 @@ jobs:
           		lastIsErr = true
           	}
 
-          	if !lastIsErr && ast.IsExported(fn.Name.Name) {
+          	if !lastIsErr && ast.IsExported(fn.Name.Name) && !isUnexportedRecv(fn) {
           		for _, rt := range retTypes {
           			id, ok := rt.(*ast.Ident)
           			if !ok || !safeScalarTypes[id.Name] {
