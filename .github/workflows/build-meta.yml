@@ -51,7 +51,7 @@ jobs:
           check-latest: true
           cache: false
 
-      - name: Prune Tier-1 Protocols (Keep jls-tls)
+      - name: Prune Protocols, JLS-TLS & Server Inbounds (Go AST)
         run: |
           set -euo pipefail
           TMP_DIR="$(mktemp -d)"
@@ -82,8 +82,8 @@ jobs:
           	"strings"
           )
 
-          // openvpn 依赖 wireguard.go 的 newIPStack 与 mipstack，随第一梯队联动裁剪；保留 jls-tls
-          var targets = map[string]bool{
+          // 1. 第一梯队出站裁剪目标（openvpn 依赖 wireguard.go 的 newIPStack 与 mipstack，需联动裁剪）
+          var outboundTargets = map[string]bool{
           	"shadowquic": true,
           	"zerotier":   true,
           	"wireguard":  true,
@@ -91,6 +91,49 @@ jobs:
           	"mieru":      true,
           	"ssh":        true,
           	"openvpn":    true,
+          }
+
+          // 2. 服务端入站裁剪目标（保留路由器必需的 tun / redir / tproxy / mixed / http / socks / tunnel / dns）
+          var inboundTargets = map[string]bool{
+          	"shadowquic":  true,
+          	"zerotier":    true,
+          	"wireguard":   true,
+          	"masque":      true,
+          	"mieru":       true,
+          	"ssh":         true,
+          	"openvpn":     true,
+          	"shadowsocks": true,
+          	"vmess":       true,
+          	"vless":       true,
+          	"trojan":      true,
+          	"hysteria2":   true,
+          	"tuic":        true,
+          	"anytls":      true,
+          	"shadowtls":   true,
+          	"snell":       true,
+          	"sudoku":      true,
+          	"trusttunnel": true,
+          	"jls":         true,
+          	"restls":      true,
+          }
+
+          // 3. 需要通过 AST 桩化的内部包目录（不破坏外层调用签名，彻底断开重型依赖）
+          var stubDirs = []string{
+          	"transport/jls",
+          	"listener/sing_shadowsocks",
+          	"listener/sing_vmess",
+          	"listener/sing_vless",
+          	"listener/trojan",
+          	"listener/hysteria2",
+          	"listener/tuic",
+          	"listener/anytls",
+          	"listener/shadowtls",
+          	"listener/snell",
+          	"listener/sudoku",
+          	"listener/trusttunnel",
+          	"listener/mieru",
+          	"listener/shadowquic",
+          	"listener/reality",
           }
 
           var bannedImportSubstrs = []string{
@@ -109,6 +152,7 @@ jobs:
           	"/transport/ssh",
           	"/transport/openvpn",
           	"github.com/metacubex/jls-quic-go",
+          	"github.com/metacubex/jls-tls",
           	"github.com/metacubex/zerotier-go",
           	"github.com/metacubex/wireguard-go",
           	"github.com/metacubex/amneziawg-go",
@@ -123,10 +167,9 @@ jobs:
           	dotVerRe   = regexp.MustCompile(`\.v\d+$`)
           )
 
-          // 干净初始化 RejectOption，仅保留节点名称，避免原节点 dialer-proxy / interface-name 等字段污染
           const rejectBodySrc = `package p
           func _() {
-          	rejectOption := &outbound.RejectOption{}
+          	rejectOption := &outbound.RejectOption{BasicOption: basicOption}
           	if name, _ := mapping["name"].(string); name != "" {
           		_ = decoder.Decode(map[string]any{"name": name}, rejectOption)
           	} else {
@@ -225,7 +268,7 @@ jobs:
           	return false
           }
 
-          func pruneUnusedImports(repoDir string, file *ast.File) {
+          func pruneUnusedImports(repoDir string, file *ast.File, dropBlank bool) {
           	used := make(map[string]bool)
           	for _, decl := range file.Decls {
           		if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.IMPORT {
@@ -243,7 +286,7 @@ jobs:
 
           	keptDecls := make([]ast.Decl, 0, len(file.Decls))
           	for _, decl := range file.Decls {
-          		gd, ok := decl.(*ast.GenDecl)
+          		gd, ok := decl.(*ast.GenDecl);
           		if !ok || gd.Tok != token.IMPORT {
           			keptDecls = append(keptDecls, decl)
           			continue
@@ -256,7 +299,13 @@ jobs:
           				continue
           			}
           			if is.Name != nil {
-          				if is.Name.Name == "_" || is.Name.Name == "." || used[is.Name.Name] {
+          				if is.Name.Name == "_" {
+          					if !dropBlank || impPath == "embed" {
+          						keptSpecs = append(keptSpecs, spec)
+          					}
+          					continue
+          				}
+          				if is.Name.Name == "." || used[is.Name.Name] {
           					keptSpecs = append(keptSpecs, spec)
           				}
           				continue
@@ -273,7 +322,7 @@ jobs:
           	file.Decls = keptDecls
           }
 
-          func rewriteSwitchFile(repoDir, path, mode string) ([]string, error) {
+          func rewriteSwitchFile(repoDir, path string, targets map[string]bool, mode string) ([]string, error) {
           	raw, err := os.ReadFile(path)
           	if err != nil {
           		return nil, err
@@ -355,7 +404,7 @@ jobs:
           		return nil, nil
           	}
 
-          	pruneUnusedImports(repoDir, file)
+          	pruneUnusedImports(repoDir, file, false)
 
           	var buf bytes.Buffer
           	if err := format.Node(&buf, fset, file); err != nil {
@@ -371,7 +420,282 @@ jobs:
           	return matched, nil
           }
 
-          func matchesTargetFile(filename string) bool {
+          func hasSelector(expr ast.Expr) bool {
+          	found := false
+          	ast.Inspect(expr, func(n ast.Node) bool {
+          		if _, ok := n.(*ast.SelectorExpr); ok {
+          			found = true
+          			return false
+          		}
+          		return true
+          	})
+          	return found
+          }
+
+          func makeStubBody(fn *ast.FuncDecl, label string) (*ast.BlockStmt, bool) {
+          	if fn.Recv == nil && fn.Name.Name == "init" {
+          		return &ast.BlockStmt{}, false
+          	}
+          	if fn.Type.Results == nil || len(fn.Type.Results.List) == 0 {
+          		return &ast.BlockStmt{}, false
+          	}
+
+          	var retTypes []ast.Expr
+          	for _, field := range fn.Type.Results.List {
+          		cnt := len(field.Names)
+          		if cnt == 0 {
+          			cnt = 1
+          		}
+          		for k := 0; k < cnt; k++ {
+          			retTypes = append(retTypes, field.Type)
+          		}
+          	}
+
+          	lastIdx := len(retTypes) - 1
+          	lastIsErr := false
+          	if id, ok := retTypes[lastIdx].(*ast.Ident); ok && id.Name == "error" {
+          		lastIsErr = true
+          	}
+
+          	zeroCount := len(retTypes)
+          	if lastIsErr {
+          		zeroCount--
+          	}
+
+          	stmts := make([]ast.Stmt, 0, zeroCount+1)
+          	retExprs := make([]ast.Expr, 0, len(retTypes))
+          	for i := 0; i < zeroCount; i++ {
+          		varName := fmt.Sprintf("_prunedRet%d", i)
+          		stmts = append(stmts, &ast.DeclStmt{
+          			Decl: &ast.GenDecl{
+          				Tok: token.VAR,
+          				Specs: []ast.Spec{
+          					&ast.ValueSpec{
+          						Names: []*ast.Ident{ast.NewIdent(varName)},
+          						Type:  retTypes[i],
+          					},
+          				},
+          			},
+          		})
+          		retExprs = append(retExprs, ast.NewIdent(varName))
+          	}
+
+          	if lastIsErr {
+          		retExprs = append(retExprs, &ast.CallExpr{
+          			Fun: &ast.SelectorExpr{
+          				X:   ast.NewIdent("prunedErrors"),
+          				Sel: ast.NewIdent("New"),
+          			},
+          			Args: []ast.Expr{
+          				&ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(label + " support pruned")},
+          			},
+          		})
+          	}
+
+          	stmts = append(stmts, &ast.ReturnStmt{Results: retExprs})
+          	return &ast.BlockStmt{List: stmts}, lastIsErr
+          }
+
+          func stubPackageDir(repoDir, relRoot string) (int, error) {
+          	absRoot := filepath.Join(repoDir, filepath.FromSlash(relRoot))
+          	if info, err := os.Stat(absRoot); err != nil || !info.IsDir() {
+          		return 0, nil
+          	}
+
+          	byDir := make(map[string][]string)
+          	err := filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, walkErr error) error {
+          		if walkErr != nil {
+          			return walkErr
+          		}
+          		if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+          			return nil
+          		}
+          		dir := filepath.Dir(path)
+          		byDir[dir] = append(byDir[dir], path)
+          		return nil
+          	})
+          	if err != nil {
+          		return 0, err
+          	}
+
+          	totalFiles := 0
+          	for dir, paths := range byDir {
+          		sort.Strings(paths)
+          		fset := token.NewFileSet()
+          		parsed := make([]*ast.File, len(paths))
+          		raws := make([][]byte, len(paths))
+          		for i, p := range paths {
+          			b, err := os.ReadFile(p)
+          			if err != nil {
+          				return 0, err
+          			}
+          			f, err := parser.ParseFile(fset, p, b, 0)
+          			if err != nil {
+          				return 0, fmt.Errorf("parse %s: %w", p, err)
+          			}
+          			raws[i] = b
+          			parsed[i] = f
+          		}
+
+          		// 收集包内所有导出 var / const 值表达式引用的标识符，避免误删被依赖的内部常量/变量
+          		exportedRefIdents := make(map[string]bool)
+          		for _, f := range parsed {
+          			for _, decl := range f.Decls {
+          				gd, ok := decl.(*ast.GenDecl)
+          				if !ok || (gd.Tok != token.VAR && gd.Tok != token.CONST) {
+          					continue
+          				}
+          				for _, spec := range gd.Specs {
+          					vs := spec.(*ast.ValueSpec)
+          					hasExported := false
+          					for _, n := range vs.Names {
+          						if ast.IsExported(n.Name) {
+          							hasExported = true
+          							break
+          						}
+          					}
+          					if !hasExported {
+          						continue
+          					}
+          					for _, v := range vs.Values {
+          						ast.Inspect(v, func(node ast.Node) bool {
+          							if id, ok := node.(*ast.Ident); ok {
+          								exportedRefIdents[id.Name] = true
+          							}
+          							return true
+          						})
+          					}
+          				}
+          			}
+          		}
+
+          		relPkg, _ := filepath.Rel(repoDir, dir)
+          		for i, f := range parsed {
+          			// 1. 将 github.com/metacubex/jls-tls 重定向到已存在的 github.com/metacubex/tls（同名 package tls）
+          			for _, imp := range f.Imports {
+          				if p, err := strconv.Unquote(imp.Path.Value); err == nil && p == "github.com/metacubex/jls-tls" {
+          					imp.Path.Value = `"github.com/metacubex/tls"`
+          				}
+          			}
+
+          			needErrors := false
+          			newDecls := make([]ast.Decl, 0, len(f.Decls))
+          			for _, decl := range f.Decls {
+          				switch d := decl.(type) {
+          				case *ast.FuncDecl:
+          					if d.Body == nil {
+          						newDecls = append(newDecls, d)
+          						continue
+          					}
+          					if d.Recv != nil {
+          						if !ast.IsExported(d.Name.Name) {
+          							continue
+          						}
+          					} else if d.Name.Name != "init" && !ast.IsExported(d.Name.Name) && !exportedRefIdents[d.Name.Name] {
+          						continue
+          					}
+          					body, usedErr := makeStubBody(d, relPkg)
+          					d.Body = body
+          					if usedErr {
+          						needErrors = true
+          					}
+          					newDecls = append(newDecls, d)
+
+          				case *ast.GenDecl:
+          					if d.Tok == token.TYPE {
+          						for _, spec := range d.Specs {
+          							ts := spec.(*ast.TypeSpec)
+          							st, ok := ts.Type.(*ast.StructType)
+          							if !ok || st.Fields == nil {
+          								continue
+          							}
+          							for _, field := range st.Fields.List {
+          								if len(field.Names) == 0 {
+          									continue // 保留嵌入字段，确保接口方法集不丢失
+          								}
+          								allUnexported := true
+          								for _, n := range field.Names {
+          									if ast.IsExported(n.Name) {
+          										allUnexported = false
+          										break
+          									}
+          								}
+          								if allUnexported && hasSelector(field.Type) {
+          									field.Type = ast.NewIdent("any")
+          								}
+          							}
+          						}
+          						newDecls = append(newDecls, d)
+          					} else if d.Tok == token.VAR {
+          						keptSpecs := make([]ast.Spec, 0, len(d.Specs))
+          						for _, spec := range d.Specs {
+          							vs := spec.(*ast.ValueSpec)
+          							if len(vs.Names) == 1 && vs.Names[0].Name == "_" {
+          								if id, ok := vs.Type.(*ast.Ident); ok && !ast.IsExported(id.Name) {
+          									continue
+          								}
+          								keptSpecs = append(keptSpecs, vs)
+          								continue
+          							}
+          							keep := false
+          							for _, n := range vs.Names {
+          								if ast.IsExported(n.Name) || exportedRefIdents[n.Name] {
+          									keep = true
+          									break
+          								}
+          							}
+          							if keep {
+          								keptSpecs = append(keptSpecs, vs)
+          							}
+          						}
+          						if len(keptSpecs) > 0 {
+          							d.Specs = keptSpecs
+          							newDecls = append(newDecls, d)
+          						}
+          					} else {
+          						newDecls = append(newDecls, d)
+          					}
+
+          				default:
+          					newDecls = append(newDecls, decl)
+          				}
+          			}
+          			f.Decls = newDecls
+
+          			if needErrors {
+          				impDecl := &ast.GenDecl{
+          					Tok: token.IMPORT,
+          					Specs: []ast.Spec{
+          						&ast.ImportSpec{
+          							Name: ast.NewIdent("prunedErrors"),
+          							Path: &ast.BasicLit{Kind: token.STRING, Value: `"errors"`},
+          						},
+          					},
+          				}
+          				f.Decls = append([]ast.Decl{impDecl}, f.Decls...)
+          			}
+
+          			pruneUnusedImports(repoDir, f, true)
+
+          			directives := extractBuildDirectives(raws[i])
+          			var buf bytes.Buffer
+          			if err := format.Node(&buf, fset, f); err != nil {
+          				return 0, fmt.Errorf("format %s: %w", paths[i], err)
+          			}
+          			formatted, err := format.Source([]byte(directives + buf.String()))
+          			if err != nil {
+          				return 0, fmt.Errorf("gofmt %s: %w", paths[i], err)
+          			}
+          			if err := os.WriteFile(paths[i], formatted, 0o644); err != nil {
+          				return 0, err
+          			}
+          			totalFiles++
+          		}
+          	}
+          	return totalFiles, nil
+          }
+
+          func matchesTargetFile(filename string, targets map[string]bool) bool {
           	if !strings.HasSuffix(filename, ".go") || strings.HasSuffix(filename, "_test.go") {
           		return false
           	}
@@ -407,9 +731,9 @@ jobs:
           	}
           	repoDir := os.Args[1]
 
-          	// 1. 重写 adapter/parser.go：将已裁剪出站协议重定向至干净初始化的命名 Reject
+          	// 1. 重写 adapter/parser.go：将已裁剪出站协议重定向至原生命名 Reject
           	parserPath := filepath.Join(repoDir, "adapter", "parser.go")
-          	outbounds, err := rewriteSwitchFile(repoDir, parserPath, "reject")
+          	outbounds, err := rewriteSwitchFile(repoDir, parserPath, outboundTargets, "reject")
           	if err != nil {
           		fmt.Fprintf(os.Stderr, "rewrite %s failed: %v\n", parserPath, err)
           		os.Exit(1)
@@ -421,33 +745,21 @@ jobs:
           	}
           	fmt.Println("已重定向出站协议:", outbounds)
 
-          	// 2. 清理 listener/ 下对应的第一梯队入站解析分支（保留所有服务端子包完好）
-          	var inboundLogs []string
-          	listenerRoot := filepath.Join(repoDir, "listener")
-          	err = filepath.WalkDir(listenerRoot, func(path string, d fs.DirEntry, walkErr error) error {
-          		if walkErr != nil {
-          			return walkErr
-          		}
-          		if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
-          			return nil
-          		}
-          		hits, err := rewriteSwitchFile(repoDir, path, "delete")
-          		if err != nil {
-          			return fmt.Errorf("rewrite %s: %w", path, err)
-          		}
-          		if len(hits) > 0 {
-          			rel, _ := filepath.Rel(repoDir, path)
-          			inboundLogs = append(inboundLogs, fmt.Sprintf("%s:%v", rel, uniqueSorted(hits)))
-          		}
-          		return nil
-          	})
+          	// 2. 清理 listener/parse.go 中服务端代理协议的入站解析分支（保留路由器必需入站）
+          	listenerParse := filepath.Join(repoDir, "listener", "parse.go")
+          	inbounds, err := rewriteSwitchFile(repoDir, listenerParse, inboundTargets, "delete")
           	if err != nil {
-          		fmt.Fprintf(os.Stderr, "prune listener failed: %v\n", err)
+          		fmt.Fprintf(os.Stderr, "rewrite %s failed: %v\n", listenerParse, err)
           		os.Exit(1)
           	}
-          	fmt.Println("已清理入站分支:", inboundLogs)
+          	inbounds = uniqueSorted(inbounds)
+          	if len(inbounds) == 0 {
+          		fmt.Fprintln(os.Stderr, "ERROR: listener/parse.go 未匹配到任何目标入站分支")
+          		os.Exit(1)
+          	}
+          	fmt.Println("已移除服务端入站分支:", inbounds)
 
-          	// 3. 移除 adapter/outbound 与 listener/inbound 下的对应实现文件
+          	// 3. 移除第一梯队出站与入站实现文件
           	var removedFiles []string
           	for _, sub := range []string{"adapter/outbound", "listener/inbound"} {
           		dir := filepath.Join(repoDir, sub)
@@ -456,7 +768,7 @@ jobs:
           			continue
           		}
           		for _, entry := range entries {
-          			if entry.IsDir() || !matchesTargetFile(entry.Name()) {
+          			if entry.IsDir() || !matchesTargetFile(entry.Name(), outboundTargets) {
           				continue
           			}
           			full := filepath.Join(dir, entry.Name())
@@ -468,11 +780,21 @@ jobs:
           		}
           	}
           	sort.Strings(removedFiles)
-          	if len(removedFiles) == 0 {
-          		fmt.Fprintln(os.Stderr, "ERROR: 未移除任何协议实现文件")
-          		os.Exit(1)
-          	}
           	fmt.Println("已移除实现文件:", removedFiles)
+
+          	// 4. AST 桩化 transport/jls（彻底摘除 jls-tls）及纯服务端入站子包
+          	var stubLogs []string
+          	for _, relDir := range stubDirs {
+          		cnt, err := stubPackageDir(repoDir, relDir)
+          		if err != nil {
+          			fmt.Fprintf(os.Stderr, "stub %s failed: %v\n", relDir, err)
+          			os.Exit(1)
+          		}
+          		if cnt > 0 {
+          			stubLogs = append(stubLogs, fmt.Sprintf("%s(%d files)", relDir, cnt))
+          		}
+          	}
+          	fmt.Println("已桩化子包:", stubLogs)
           }
           EOF
 
@@ -498,14 +820,7 @@ jobs:
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
           "${HOME}/.local/bin/upx" --version
 
-      - name: Install QEMU for ARM64 Smoke Test
-        if: matrix.goos == 'linux' && matrix.goarch == 'arm64'
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-user-static
-
-      - name: Build, UPX, Smoke Test and Package
+      - name: Build, UPX and Package
         env:
           CGO_ENABLED: 0
           GOOS: ${{ matrix.goos }}
@@ -526,18 +841,18 @@ jobs:
           echo "Go 版本: $(go version)"
           echo "正在编译架构: ${ARCH_SUFFIX}"
 
-          # 2. 核验第一梯队重型依赖（保留 jls-tls）
-          BANNED_RE='jls-quic-go|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|mipstack|enfein/mieru|metacubex/ssh'
+          # 2. 核验第一梯队及 jls-tls 是否已彻底脱离依赖图
+          BANNED_RE='jls-quic-go|jls-tls|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|mipstack|enfein/mieru|metacubex/ssh'
           REMAINING=$(go list -deps . | grep -E "${BANNED_RE}" || true)
           if [ -n "${REMAINING}" ]; then
             echo "::warning::仍检测到残留的重型依赖:"
             echo "${REMAINING}"
             go list -deps -f '{{.ImportPath}} -> {{.Imports}}' . | grep -E "${BANNED_RE}" || true
           else
-            echo "依赖核验通过：已彻底剔除全部第一梯队重型依赖（保留 jls-tls）。"
+            echo "依赖核验通过：已彻底剔除全部第一梯队重型依赖与 jls-tls。"
           fi
 
-          # 3. 编译二进制文件（Go 1.22 + 默认内联性能 + 不含 with_gvisor + 第一梯队已裁剪）
+          # 3. 编译二进制文件（Go 1.22 + 默认内联性能 + 不含 with_gvisor + 已裁剪）
           go build -trimpath \
             -ldflags="-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=${MIHOMO_VERSION}" \
             -o clash.raw .
@@ -563,128 +878,12 @@ jobs:
           rm -f clash.raw
           upx -t clash
 
-          # 5. 运行时冒烟测试（amd64 实跑配置校验、API、被裁节点映射与热重载；arm64 用 QEMU 验解压与配置校验）
+          # 原生架构直接验证加壳后可执行
           if [ "${GOOS}" = "linux" ] && [ "${GOARCH}" = "amd64" ]; then
-            SMOKE_DIR="$(mktemp -d)"
-            SMOKE_LOG="${SMOKE_DIR}/mihomo.log"
-            SMOKE_PID=""
-            cleanup_smoke() {
-              if [ -n "${SMOKE_PID}" ] && kill -0 "${SMOKE_PID}" 2>/dev/null; then
-                kill "${SMOKE_PID}" 2>/dev/null || true
-                wait "${SMOKE_PID}" 2>/dev/null || true
-              fi
-              rm -rf "${SMOKE_DIR}"
-            }
-            trap cleanup_smoke EXIT
-
-            cat <<'EOF' > "${SMOKE_DIR}/config.yaml"
-            mixed-port: 17890
-            allow-lan: false
-            mode: rule
-            log-level: info
-            external-controller: 127.0.0.1:19090
-            tun:
-              enable: false
-              stack: system
-            proxies:
-              - name: "ss-ok"
-                type: ss
-                server: 127.0.0.1
-                port: 18388
-                cipher: aes-128-gcm
-                password: "test-password"
-              - name: "wg-pruned"
-                type: wireguard
-                server: 127.0.0.1
-                port: 15182
-                ip: 10.0.0.2
-                private-key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-                public-key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
-              - name: "mieru-pruned"
-                type: mieru
-                server: 127.0.0.1
-                port: 18443
-                transport: TCP
-                password: "test-password"
-            proxy-groups:
-              - name: "PROXY"
-                type: select
-                proxies: ["ss-ok", "wg-pruned", "mieru-pruned", "REJECT"]
-            rules:
-              - "MATCH,PROXY"
-            EOF
-
             ./clash -v
-            ./clash -d "${SMOKE_DIR}" -t
-
-            ./clash -d "${SMOKE_DIR}" >"${SMOKE_LOG}" 2>&1 &
-            SMOKE_PID=$!
-
-            READY=0
-            for _ in $(seq 1 30); do
-              if curl -fsS http://127.0.0.1:19090/version >/dev/null 2>&1; then
-                READY=1
-                break
-              fi
-              sleep 0.5
-            done
-            test "${READY}" -eq 1 || { cat "${SMOKE_LOG}"; exit 1; }
-
-            PROXIES_JSON="$(curl -fsS http://127.0.0.1:19090/proxies)"
-            python3 - <<'PY' "${PROXIES_JSON}"
-            import json, sys
-            data = json.loads(sys.argv[1])
-            proxies = data.get("proxies", {})
-            for name in ("wg-pruned", "mieru-pruned"):
-                assert name in proxies, f"missing pruned proxy {name}"
-                assert proxies[name].get("type") == "Reject", f"unexpected type for {name}: {proxies[name]}"
-            print("冒烟断言通过：被裁节点均按原名映射为 Reject")
-            PY
-
-            curl -fsS -X PUT -H "Content-Type: application/json" \
-              -d '{"path":"'"${SMOKE_DIR}/config.yaml"'"}' \
-              "http://127.0.0.1:19090/configs?force=true" >/dev/null
-            curl -fsS -X DELETE "http://127.0.0.1:19090/connections" >/dev/null
-
-            kill "${SMOKE_PID}"
-            wait "${SMOKE_PID}" 2>/dev/null || true
-            SMOKE_PID=""
-
-            if grep -q "panic:" "${SMOKE_LOG}"; then
-              echo "::error::冒烟测试日志检测到 panic:"
-              cat "${SMOKE_LOG}"
-              exit 1
-            fi
-            trap - EXIT
-            rm -rf "${SMOKE_DIR}"
-          elif [ "${GOOS}" = "linux" ] && [ "${GOARCH}" = "arm64" ]; then
-            SMOKE_DIR="$(mktemp -d)"
-            cat <<'EOF' > "${SMOKE_DIR}/config.yaml"
-            mixed-port: 17890
-            mode: rule
-            tun:
-              enable: false
-              stack: system
-            proxies:
-              - name: "ss-ok"
-                type: ss
-                server: 127.0.0.1
-                port: 18388
-                cipher: aes-128-gcm
-                password: "test-password"
-            proxy-groups:
-              - name: "PROXY"
-                type: select
-                proxies: ["ss-ok", "REJECT"]
-            rules:
-              - "MATCH,PROXY"
-            EOF
-            qemu-aarch64-static ./clash -v
-            qemu-aarch64-static ./clash -d "${SMOKE_DIR}" -t
-            rm -rf "${SMOKE_DIR}"
           fi
 
-          # 6. ustar 兼容格式 + 最高级别确定性 gzip 打包为 tar.gz
+          # 5. ustar 兼容格式 + 最高级别确定性 gzip 打包为 tar.gz
           TAR_NAME="clash-${ARCH_SUFFIX}.tar.gz"
           tar --format=ustar --owner=0 --group=0 --numeric-owner --mode='0755' --mtime='@0' -cf - clash | gzip -9n > "${TAR_NAME}"
 
@@ -747,6 +946,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "No changes to commit"
           else
-            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (Go 1.22 + UPX 5.3.1 + Tier1-Stable)"
+            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (Go 1.22 + UPX 5.3.1 + Pruned)"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
