@@ -51,6 +51,370 @@ jobs:
           check-latest: true
           cache: false
 
+      - name: Prune Tier-1 Protocols (Go AST)
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+
+          cat <<'EOF' > "${TMP_DIR}/go.mod"
+          module pruner
+
+          go 1.22
+          EOF
+
+          cat <<'EOF' > "${TMP_DIR}/prune.go"
+          package main
+
+          import (
+          	"bytes"
+          	"fmt"
+          	"go/ast"
+          	"go/format"
+          	"go/parser"
+          	"go/token"
+          	"io/fs"
+          	"os"
+          	"path/filepath"
+          	"regexp"
+          	"sort"
+          	"strconv"
+          	"strings"
+          )
+
+          // openvpn 在 v1.19.30 中直接依赖 wireguard.go 的 newIPStack 与 mipstack，必须随第一梯队联动裁剪
+          var targets = map[string]bool{
+          	"shadowquic": true,
+          	"zerotier":   true,
+          	"wireguard":  true,
+          	"masque":     true,
+          	"mieru":      true,
+          	"ssh":        true,
+          	"openvpn":    true,
+          }
+
+          var bannedImportSubstrs = []string{
+          	"/listener/shadowquic",
+          	"/listener/zerotier",
+          	"/listener/wireguard",
+          	"/listener/masque",
+          	"/listener/mieru",
+          	"/listener/ssh",
+          	"/listener/openvpn",
+          	"/transport/shadowquic",
+          	"/transport/zerotier",
+          	"/transport/wireguard",
+          	"/transport/masque",
+          	"/transport/mieru",
+          	"/transport/ssh",
+          	"/transport/openvpn",
+          	"github.com/metacubex/jls-quic-go",
+          	"github.com/metacubex/jls-tls",
+          	"github.com/metacubex/zerotier-go",
+          	"github.com/metacubex/wireguard-go",
+          	"github.com/metacubex/amneziawg-go",
+          	"github.com/metacubex/sing-wireguard",
+          	"github.com/metacubex/connect-ip-go",
+          	"github.com/enfein/mieru",
+          	"github.com/metacubex/ssh",
+          }
+
+          var (
+          	majorVerRe = regexp.MustCompile(`^v\d+$`)
+          	dotVerRe   = regexp.MustCompile(`\.v\d+$`)
+          )
+
+          const rejectBodySrc = `package p
+          func _() {
+          	rejectOption := &outbound.RejectOption{BasicOption: basicOption}
+          	if name, _ := mapping["name"].(string); name != "" {
+          		_ = decoder.Decode(map[string]any{"name": name}, rejectOption)
+          	} else {
+          		_ = decoder.Decode(map[string]any{"name": "PRUNED"}, rejectOption)
+          	}
+          	proxy = outbound.NewRejectWithOption(*rejectOption)
+          }
+          `
+
+          func parseRejectBody(fset *token.FileSet) ([]ast.Stmt, error) {
+          	f, err := parser.ParseFile(fset, "reject_stub.go", rejectBodySrc, 0)
+          	if err != nil {
+          		return nil, err
+          	}
+          	fn := f.Decls[0].(*ast.FuncDecl)
+          	return fn.Body.List, nil
+          }
+
+          func isBannedImport(impPath string) bool {
+          	for _, sub := range bannedImportSubstrs {
+          		if strings.Contains(impPath, sub) {
+          			return true
+          		}
+          	}
+          	return false
+          }
+
+          func derivePkgName(impPath string) string {
+          	parts := strings.Split(impPath, "/")
+          	last := parts[len(parts)-1]
+          	if majorVerRe.MatchString(last) && len(parts) >= 2 {
+          		last = parts[len(parts)-2]
+          	}
+          	return dotVerRe.ReplaceAllString(last, "")
+          }
+
+          func pruneUnusedImports(file *ast.File) {
+          	used := make(map[string]bool)
+          	for _, decl := range file.Decls {
+          		if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.IMPORT {
+          			continue
+          		}
+          		ast.Inspect(decl, func(n ast.Node) bool {
+          			if sel, ok := n.(*ast.SelectorExpr); ok {
+          				if id, ok := sel.X.(*ast.Ident); ok {
+          					used[id.Name] = true
+          				}
+          			}
+          			return true
+          		})
+          	}
+
+          	keptDecls := make([]ast.Decl, 0, len(file.Decls))
+          	for _, decl := range file.Decls {
+          		gd, ok := decl.(*ast.GenDecl)
+          		if !ok || gd.Tok != token.IMPORT {
+          			keptDecls = append(keptDecls, decl)
+          			continue
+          		}
+          		keptSpecs := make([]ast.Spec, 0, len(gd.Specs))
+          		for _, spec := range gd.Specs {
+          			is := spec.(*ast.ImportSpec)
+          			impPath, _ := strconv.Unquote(is.Path.Value)
+          			if isBannedImport(impPath) {
+          				continue
+          			}
+          			if is.Name != nil {
+          				if is.Name.Name == "_" || is.Name.Name == "." || used[is.Name.Name] {
+          					keptSpecs = append(keptSpecs, spec)
+          				}
+          				continue
+          			}
+          			pkgName := derivePkgName(impPath)
+          			if strings.Contains(pkgName, "-") || used[pkgName] {
+          				keptSpecs = append(keptSpecs, spec)
+          			}
+          		}
+          		if len(keptSpecs) > 0 {
+          			gd.Specs = keptSpecs
+          			keptDecls = append(keptDecls, gd)
+          		}
+          	}
+          	file.Decls = keptDecls
+          }
+
+          func rewriteSwitchFile(path, mode string) ([]string, error) {
+          	fset := token.NewFileSet()
+          	file, err := parser.ParseFile(fset, path, nil, 0)
+          	if err != nil {
+          		return nil, err
+          	}
+
+          	var matched []string
+          	var parseErr error
+
+          	ast.Inspect(file, func(n ast.Node) bool {
+          		if parseErr != nil {
+          			return false
+          		}
+          		sw, ok := n.(*ast.SwitchStmt)
+          		if !ok || sw.Body == nil {
+          			return true
+          		}
+
+          		newList := make([]ast.Stmt, 0, len(sw.Body.List))
+          		for _, stmt := range sw.Body.List {
+          			cc, ok := stmt.(*ast.CaseClause)
+          			if !ok || len(cc.List) == 0 {
+          				newList = append(newList, stmt)
+          				continue
+          			}
+
+          			var keepExprs []ast.Expr
+          			var hitExprs []ast.Expr
+          			for _, expr := range cc.List {
+          				if bl, ok := expr.(*ast.BasicLit); ok && bl.Kind == token.STRING {
+          					if val, err := strconv.Unquote(bl.Value); err == nil && targets[strings.ToLower(val)] {
+          						hitExprs = append(hitExprs, expr)
+          						matched = append(matched, strings.ToLower(val))
+          						continue
+          					}
+          				}
+          				keepExprs = append(keepExprs, expr)
+          			}
+
+          			if len(hitExprs) == 0 {
+          				newList = append(newList, cc)
+          				continue
+          			}
+
+          			if len(keepExprs) > 0 {
+          				cc.List = keepExprs
+          				newList = append(newList, cc)
+          				if mode == "reject" {
+          					body, err := parseRejectBody(fset)
+          					if err != nil {
+          						parseErr = err
+          						return false
+          					}
+          					newList = append(newList, &ast.CaseClause{
+          						List: hitExprs,
+          						Body: body,
+          					})
+          				}
+          			} else if mode == "reject" {
+          				body, err := parseRejectBody(fset)
+          				if err != nil {
+          					parseErr = err
+          					return false
+          				}
+          				cc.Body = body
+          				newList = append(newList, cc)
+          			}
+          		}
+          		sw.Body.List = newList
+          		return true
+          	})
+
+          	if parseErr != nil {
+          		return nil, parseErr
+          	}
+          	if len(matched) == 0 {
+          		return nil, nil
+          	}
+
+          	pruneUnusedImports(file)
+
+          	var buf bytes.Buffer
+          	if err := format.Node(&buf, fset, file); err != nil {
+          		return nil, err
+          	}
+          	formatted, err := format.Source(buf.Bytes())
+          	if err != nil {
+          		return nil, err
+          	}
+          	if err := os.WriteFile(path, formatted, 0o644); err != nil {
+          		return nil, err
+          	}
+          	return matched, nil
+          }
+
+          func matchesTargetFile(filename string) bool {
+          	if !strings.HasSuffix(filename, ".go") || strings.HasSuffix(filename, "_test.go") {
+          		return false
+          	}
+          	stem := strings.TrimSuffix(strings.ToLower(filename), ".go")
+          	if targets[stem] {
+          		return true
+          	}
+          	for t := range targets {
+          		if strings.HasPrefix(stem, t+"_") {
+          			return true
+          		}
+          	}
+          	return false
+          }
+
+          func uniqueSorted(items []string) []string {
+          	seen := make(map[string]bool, len(items))
+          	out := make([]string, 0, len(items))
+          	for _, item := range items {
+          		if !seen[item] {
+          			seen[item] = true
+          			out = append(out, item)
+          		}
+          	}
+          	sort.Strings(out)
+          	return out
+          }
+
+          func main() {
+          	if len(os.Args) != 2 {
+          		fmt.Fprintln(os.Stderr, "usage: prune <repo-dir>")
+          		os.Exit(1)
+          	}
+          	repoDir := os.Args[1]
+
+          	// 1. 重写 adapter/parser.go：将已裁剪出站协议重定向至原生命名 Reject
+          	parserPath := filepath.Join(repoDir, "adapter", "parser.go")
+          	outbounds, err := rewriteSwitchFile(parserPath, "reject")
+          	if err != nil {
+          		fmt.Fprintf(os.Stderr, "rewrite %s failed: %v\n", parserPath, err)
+          		os.Exit(1)
+          	}
+          	outbounds = uniqueSorted(outbounds)
+          	if len(outbounds) == 0 {
+          		fmt.Fprintln(os.Stderr, "ERROR: adapter/parser.go 未匹配到任何目标协议分支")
+          		os.Exit(1)
+          	}
+          	fmt.Println("已重定向出站协议:", outbounds)
+
+          	// 2. 清理 listener/ 下对应的入站解析分支（如 mieru、shadowquic）
+          	var inboundLogs []string
+          	listenerRoot := filepath.Join(repoDir, "listener")
+          	err = filepath.WalkDir(listenerRoot, func(path string, d fs.DirEntry, walkErr error) error {
+          		if walkErr != nil {
+          			return walkErr
+          		}
+          		if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+          			return nil
+          		}
+          		hits, err := rewriteSwitchFile(path, "delete")
+          		if err != nil {
+          			return fmt.Errorf("rewrite %s: %w", path, err)
+          		}
+          		if len(hits) > 0 {
+          			rel, _ := filepath.Rel(repoDir, path)
+          			inboundLogs = append(inboundLogs, fmt.Sprintf("%s:%v", rel, uniqueSorted(hits)))
+          		}
+          		return nil
+          	})
+          	if err != nil {
+          		fmt.Fprintf(os.Stderr, "prune listener failed: %v\n", err)
+          		os.Exit(1)
+          	}
+          	fmt.Println("已清理入站分支:", inboundLogs)
+
+          	// 3. 严格按目标协议文件名移除 adapter/outbound 与 listener/inbound 下的实现文件
+          	var removedFiles []string
+          	for _, sub := range []string{"adapter/outbound", "listener/inbound"} {
+          		dir := filepath.Join(repoDir, sub)
+          		entries, err := os.ReadDir(dir)
+          		if err != nil {
+          			continue
+          		}
+          		for _, entry := range entries {
+          			if entry.IsDir() || !matchesTargetFile(entry.Name()) {
+          				continue
+          			}
+          			full := filepath.Join(dir, entry.Name())
+          			if err := os.Remove(full); err != nil {
+          				fmt.Fprintf(os.Stderr, "remove %s failed: %v\n", full, err)
+          				os.Exit(1)
+          			}
+          			removedFiles = append(removedFiles, filepath.Join(sub, entry.Name()))
+          		}
+          	}
+          	sort.Strings(removedFiles)
+          	if len(removedFiles) == 0 {
+          		fmt.Fprintln(os.Stderr, "ERROR: 未移除任何协议实现文件")
+          		os.Exit(1)
+          	}
+          	fmt.Println("已移除实现文件:", removedFiles)
+          }
+          EOF
+
+          (cd "${TMP_DIR}" && go run prune.go "${GITHUB_WORKSPACE}")
+
       - name: Install UPX
         env:
           UPX_SHA256: a559745c9de96101f77cab4a71c396556181b748fcade73e51cc5a6268dcecad
@@ -92,7 +456,18 @@ jobs:
           echo "Go 版本: $(go version)"
           echo "正在编译架构: ${ARCH_SUFFIX}"
 
-          # 2. 编译二进制文件（Go 1.22 最小基础体积 + 默认内联性能 + 不含 with_gvisor）
+          # 2. 核验第一梯队重型依赖是否已彻底脱离依赖图
+          BANNED_RE='jls-quic-go|jls-tls|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|mipstack|enfein/mieru|metacubex/ssh'
+          REMAINING=$(go list -deps . | grep -E "${BANNED_RE}" || true)
+          if [ -n "${REMAINING}" ]; then
+            echo "::warning::仍检测到残留的重型依赖:"
+            echo "${REMAINING}"
+            go list -deps -f '{{.ImportPath}} -> {{.Imports}}' . | grep -E "${BANNED_RE}" || true
+          else
+            echo "依赖核验通过：已彻底剔除全部第一梯队重型依赖。"
+          fi
+
+          # 3. 编译二进制文件（Go 1.22 + 默认内联性能 + 不含 with_gvisor + 第一梯队已裁剪）
           go build -trimpath \
             -ldflags="-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=${MIHOMO_VERSION}" \
             -o clash.raw .
@@ -100,7 +475,7 @@ jobs:
           RAW_SIZE=$(du -h clash.raw | cut -f1)
           echo "编译完成，原始体积: ${RAW_SIZE} ($(stat -c%s clash.raw) bytes)，开始执行 UPX 极限压缩..."
 
-          # 3. UPX 5.3.1 极限压缩（独立输出文件 + 超时强杀兜底 + 实际命中策略记录）
+          # 4. UPX 5.3.1 极限压缩（独立输出文件 + 超时强杀兜底 + 实际命中策略记录）
           rm -f clash.upx
           if timeout -k 10 480 upx --best --lzma --all-filters -o clash.upx clash.raw; then
             PACK_MODE="lzma+all-filters"
@@ -123,7 +498,7 @@ jobs:
             ./clash -v
           fi
 
-          # 4. ustar 兼容格式 + 最高级别确定性 gzip 打包为 tar.gz
+          # 5. ustar 兼容格式 + 最高级别确定性 gzip 打包为 tar.gz
           TAR_NAME="clash-${ARCH_SUFFIX}.tar.gz"
           tar --format=ustar --owner=0 --group=0 --numeric-owner --mode='0755' --mtime='@0' -cf - clash | gzip -9n > "${TAR_NAME}"
 
@@ -154,6 +529,7 @@ jobs:
 
       - name: Prepare Target Directory
         run: |
+          set -euo pipefail
           mkdir -p mihomo
           rm -f mihomo/clash-*.tar.gz
 
@@ -185,6 +561,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "No changes to commit"
           else
-            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (Go 1.22 + UPX 5.3.1)"
+            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (Go 1.22 + UPX 5.3.1 + Tier1-Pruned)"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
