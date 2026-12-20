@@ -1,74 +1,91 @@
-🚀 Mihomo 内核自动编译与压缩工作流
+# 🚀 Mihomo 内核自动编译、裁剪与极限压缩工作流
 
-本项目内置了基于 GitHub Actions 的自动化构建脚本（.github/workflows/build-meta.yml），用于自动拉取 Mihomo 源码、执行交叉编译、应用极限压缩，并将编译产物自动回推到当前仓库中，专为 OpenWrt 路由器环境设计。
+本项目内置基于 GitHub Actions 的自动化构建脚本（`.github/workflows/build-meta.yml`），用于按**指定版本 Tag** 拉取 Mihomo 源码，执行 **Go AST 协议裁剪**、**多架构交叉编译**、**UPX 5.3.1 极限压缩**与确定性打包，并将产物自动回推至仓库的 `mihomo/` 目录。
 
-本仓库的目标是让用户无需手动编译源码、无需手工处理压缩和解压，只需下载官方兼容格式的内核包，即可直接用于 OpenClash 的“内核更新”功能。
+整体方案专为 **Flash 闪存空间紧张的 OpenWrt / 嵌入式路由器**优化，在不牺牲转发吞吐性能（保留 Go 默认函数内联）的前提下尽可能压低落盘体积，生成的标准 `.tar.gz` 压缩包可直接用于 OpenClash、ShellCrash 等面板的内核更新。
 
-同时，本项目已完整兼容 Cloudflare Warp 的 MASQUE 协议，能够在主流路由器场景中稳定支持更现代的代理接入方式，进一步提升了兼容性与使用体验。
+---
 
-## 🔄 版本升级说明
+## 🎯 手动指定 Mihomo 版本（核心配置）
 
-本项目已完成从 Mihomo v1.19.13 平滑升级至 v1.19.30。此次升级重点提升了内核稳定性、兼容性和性能表现，同时保持与 OpenClash 的高度兼容，减少因版本差异带来的适配问题。
+> **重要说明：** 本工作流**不会**自动跟踪上游浮动分支（如 `Meta`），而是严格按照 `.github/workflows/build-meta.yml` 中 `env.MIHOMO_VERSION` 指定的 **Release Tag** 拉取源码并注入内核版本号。如需切换或锁定特定版本，请按以下 3 步手动操作：
 
-升级内容包括：
+### 1. 修改工作流中的目标版本号
 
-- 同步最新 Mihomo Meta 分支代码
-- 优化编译参数和交叉编译链配置
-- 细化 UPX 压缩策略，进一步降低二进制体积
-- 维持 OpenClash 可直接识别的标准压缩包格式
-- 完善对 Cloudflare Warp MASQUE 协议的支持与兼容性
+打开 `.github/workflows/build-meta.yml`，修改文件顶部的 `MIHOMO_VERSION` 字段（必须与 [MetaCubeX/mihomo Releases](https://github.com/MetaCubeX/mihomo/releases) 中的完整 Tag 一致，保留 `v` 前缀）：
+
+```yaml
+env:
+  MIHOMO_VERSION: v1.19.30   # 👈 手动修改此处即可切换编译版本（如 v1.19.30）
+  UPX_VERSION: 5.3.1
+```
+
+### 2. 提交修改到目标分支
+
+将更改提交并推送到你的分支（例如 `main`）。
+
+### 3. 手动触发构建
+
+1. 进入仓库顶部的 **Actions** 页面；
+2. 在左侧选择 **Compile, Compress and Push Meta Core**；
+3. 点击右侧 **Run workflow**，确认 **Use workflow from** 选择的是**分支**（非 Tag），点击运行即可。
+
+> **跨版本切换提示：** 当前工作流为追求最小原始二进制体积，默认锁定 `go-version: '1.22'` 并启用了针对 `v1.19.30` 的 AST 协议裁剪。如果日后手动切换到更高版本的 Mihomo 且上游 `go.mod` 要求更新的 Go 工具链，请同步调整 `Setup Go` 中的 `go-version`（或改为 `go-version-file: 'go.mod'`），并在构建日志中确认裁剪与依赖核验步骤正常通过。
+
+---
 
 ## ✨ 核心特性
 
-### ⚡ 全自动跨平台编译
-利用 GitHub Actions 的矩阵构建能力，可在同一时间并发编译多种路由器架构的内核二进制，覆盖以下常见平台：
+### ✂️ Go AST 源码级协议裁剪（大幅瘦身 + 订阅防崩盘）
 
-- amd64（x86_64 软路由）
-- arm64（ARMv8，如树莓派、R2S / R4S）
-- armv7（常见 ARM 硬路由）
-- mipsle-softfloat（常见 MIPS 老款路由器，如斐讯、MTK 设备）
+在编译前自动运行 Go 官方 AST 工具（`go/parser` + `go/ast`），精准摘除路由器场景极少使用但依赖庞大的重型协议栈，零转发性能损耗：
 
-### 📦 极限体积压缩（UPX）
-针对路由器 Flash 空间有限的问题，构建过程内置了 UPX 壳压缩。默认采用 --lzma --best 的优化参数，并对 MIPS 架构进行兼容性调整，在不影响功能的前提下尽可能减小二进制体积，帮助设备更好地适应有限存储环境。
+* **已裁剪协议（7 项）：** `shadowquic`、`zerotier`、`wireguard`、`masque`、`mieru`、`ssh`、`openvpn`（`openvpn` 与 `wireguard` 共用底层 `newIPStack`/`mipstack`，联动裁剪以彻底剥离重型依赖）。
+* **已保留主流协议：** `vless`（含 Reality / XHTTP 等）、`hysteria2`、`ss`（Shadowsocks / SS-2022）、`trojan`、`vmess`、`tuic`、`anytls`、`http`、`socks5` 及核心路由模块。
+* **订阅防崩盘机制：** `adapter/parser.go` 中被裁剪的出站协议不会被粗暴删除，而是重定向为保留原节点名称的原生 `Reject` 代理；即使第三方机场订阅中混入上述协议节点，内核也能正常启动且不会导致订阅解析失败。
+* **依赖图核验：** 裁剪后自动执行 `go list -deps .`，验证 `jls-quic-go`、`zerotier-go`、`wireguard-go`、`amneziawg-go`、`mipstack`、`enfein/mieru`、`metacubex/ssh` 等重型依赖已彻底脱离编译产物。
 
-### ☁️ Cloudflare Warp MASQUE 协议支持
-本项目构建的 Mihomo 内核已完美支持 Cloudflare Warp 的 MASQUE 协议，能够在路由器环境中更稳定地接入 Cloudflare 的现代代理方案。该能力可帮助用户在兼容 OpenClash 与路由器平台的同时，获得更优的网络访问体验和更高的协议兼容性。
+### 📦 极限落盘体积优化（Go 1.22 + UPX 5.3.1 + 确定性打包）
 
-### 100% 适配 OpenClash
-- 内部二进制文件统一命名为 clash
-- 对外输出标准的 .tar.gz 压缩包
-- 完全符合 OpenClash 面板“内核更新”功能的识别标准
-- 下载后可直接在 LuCI 界面中上传替换，无需通过 SSH 进行额外解压或手动配置
+* **精简编译组合：** 使用 `Go 1.22`（`CGO_ENABLED=0`、`-trimpath`、`-ldflags="-s -w -buildid="`）控制原始二进制基础体积，同时保留默认函数内联以确保千兆级转发吞吐不受影响；**不包含 `-tags with_gvisor`**，额外省下约 1–1.5 MB 压缩后空间。
+* **UPX 5.3.1 极限压缩与容错：** 从官方 Release 拉取 UPX 5.3.1 并校验 SHA256，全架构（含 `mipsle`）采用三级压缩回退策略：
+  1. 优先执行 `upx --best --lzma --all-filters`（带 `480s` 超时兜底）；
+  2. 异常或超时自动回退至 `upx --best --lzma`；
+  3. 仍失败则回退至 `upx --best`。
+* **完整性自检：** 所有架构加壳后均执行 `upx -t clash` 校验，`linux/amd64` 额外执行 `./clash -v` 验证实际可运行性。
+* **兼容路由器解包：** 外层以 `tar --format=ustar` 归零时间戳与属主、固定 `0755` 可执行权限，再经 `gzip -9n` 确定性打包，完美兼容精简版 BusyBox `tar`，且在产物无变化时避免产生无意义的重复提交。
 
-### 🤖 自动化回推仓库
-构建流程分为两个核心阶段：
+### ⚡ 全自动跨平台矩阵编译
 
-1. 并行构建：按架构分别编译并生成压缩包
-2. 合并推送：汇总所有产物并自动提交回当前仓库的 mihomo 目录
+基于 `ubuntu-26.04` 并发构建 4 种常见路由器与软路由架构：
 
-编译完成后，脚本会自动在仓库根目录创建 mihomo/ 文件夹，并将不同架构的产物统一整理并提交到对应目录，确保版本管理简洁且可追溯。
+| 目标架构 | 适用设备 | 产物文件名 |
+| :--- | :--- | :--- |
+| `linux/amd64` | x86_64 软路由 / 虚拟机 | `clash-linux-amd64.tar.gz` |
+| `linux/arm64` | ARMv8 路由器 / 树莓派 / R2S / R4S | `clash-linux-arm64.tar.gz` |
+| `linux/armv7` | 常见 32 位 ARM 硬路由 | `clash-linux-armv7.tar.gz` |
+| `linux/mipsle-softfloat` | 常见 MIPS 架构老款硬路由（如 MTK 平台） | `clash-linux-mipsle-softfloat.tar.gz` |
 
-## ⚙️ 工作流程说明
+### 🤖 安全自动化回推仓库
 
-1. 手动触发：在仓库的 Actions 页面点击 Run workflow 启动构建。
-2. 拉取源码：自动从 MetaCubeX/mihomo 的 Meta 分支拉取最新代码。
-3. 环境准备：配置 Go 1.22 编译环境，并安装 UPX 压缩工具。
-4. 构建与打包：按架构执行交叉编译、UPX 压缩，并打包为 clash-{arch}.tar.gz。
-5. 提交与发布：汇总构建产物，利用 GitHub 机器人账号自动提交并推送到仓库的 mihomo 目录中。
+* **最小权限与并发控制：** 顶层默认仅授予 `contents: read`，仅推送阶段申请 `contents: write`；通过 `concurrency` 避免多次触发产生并发写冲突，并禁止在非分支引用上触发构建与推送。
+* **产物完整性把关：** 推送前先清空 `mihomo/` 下旧压缩包，仅拉取本次 `core-*` 产物，逐一校验 4 个 `.tar.gz` 均存在且非空后再执行常规提交推送（不使用 `--force` 强推）。
 
-## 📁 产物说明
+---
 
-产物会以架构命名的方式保存，例如：
+## ⚙️ 工作流程总览
 
-- clash-amd64.tar.gz
-- clash-arm64.tar.gz
-- clash-armv7.tar.gz
-- clash-mipsle-softfloat.tar.gz
+1. **手动触发：** 在 Actions 页面对指定分支运行 `Compile, Compress and Push Meta Core`。
+2. **拉取源码：** 按 `env.MIHOMO_VERSION` 检出 `MetaCubeX/mihomo` 对应 Release Tag（禁用凭证持久化）。
+3. **准备环境与裁剪：** 配置 Go 1.22，运行 Go AST 裁剪脚本移除 7 个重型协议并清理入站引用，校验 SHA256 后安装 UPX 5.3.1。
+4. **编译、压缩与自检：** 核验依赖图 -> 交叉编译 -> UPX 极限压缩与 `upx -t` 校验 -> 打包为 `clash-linux-*.tar.gz` 并打印体积变化日志。
+5. **校验与回推：** 汇总 4 个架构产物至 `mihomo/` 目录，校验无缺失后由 `github-actions[bot]` 自动提交并推送回当前分支。
 
-这些压缩包可直接用于 OpenClash 的内核更新流程，便于在不同型号路由器中部署和替换。
+---
 
-## ✅ 使用建议
+## ⚠️ 使用前提与注意事项
 
-本项目适合希望快速获取稳定、体积更小、可直接部署的 Mihomo 内核版本的用户。无论是软路由、ARM 路由器，还是老款 MIPS 设备，都可以通过本仓库的自动化流程快速获取对应的二进制文件。
-
-如果你希望持续跟进最新内核版本，本项目的自动化构建机制可以帮助你在最短时间内完成更新与回推。
+* **TUN 模式请使用 `System` 堆栈：** 由于移除了 `-tags with_gvisor`，本内核适用于 **Redirect / TProxy** 以及 **TUN (`stack: system`)** 模式；请勿将配置文件或面板中的 TUN 堆栈切换为 `gVisor` 或 `Mixed`，否则启动会报缺少 gVisor 支持。
+* **不支持已裁剪协议：** 若你的节点强依赖 WireGuard、Cloudflare Warp (MASQUE)、ZeroTier、Mieru、ShadowQUIC、SSH 或 OpenVPN，请勿直接使用本裁剪版，或按需从工作流的 `targets` 列表中移除对应协议名后再重新构建。
+* **低内存老设备提示：** UPX 加壳可显著节省路由器闪存（Flash）占用，但进程启动时需将可执行文件完整解压至内存（RAM）。剩余内存充裕的 `arm64`/`amd64` 设备可直接替换；若用于 64–128 MB 内存的 `mipsle`/`armv7` 旧设备，建议替换后实机运行 `./clash -v` 并观察内存占用确认无 OOM。
+* **面板适配说明：** 压缩包内唯一可执行文件固定命名为 `clash`（权限 `0755`），符合 OpenClash、ShellCrash 等工具的内核包结构，下载对应架构的 `mihomo/clash-linux-*.tar.gz` 即可直接上传或拉取更新。
