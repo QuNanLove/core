@@ -1,7 +1,7 @@
 name: Compile, Compress and Push Meta Core
 
 env:
-  MIHOMO_VERSION: v1.19.11 # 如需分析对比新版，直接改为 v1.19.34 或 v1.19.35
+  MIHOMO_VERSION: v1.19.34 # 如需测试最新小版可直接改为 v1.19.35
   UPX_VERSION: 5.3.1
 
 on:
@@ -82,7 +82,7 @@ jobs:
           	"strings"
           )
 
-          // openvpn 在 v1.19.30 中直接依赖 wireguard.go 的 newIPStack 与 mipstack，必须随第一梯队联动裁剪
+          // openvpn 依赖 wireguard.go 的 newIPStack 与 mipstack，必须随第一梯队联动裁剪
           var targets = map[string]bool{
           	"shadowquic": true,
           	"zerotier":   true,
@@ -453,29 +453,34 @@ jobs:
             ARCH_SUFFIX="${ARCH_SUFFIX}-${GOMIPS}"
           fi
 
+          BUILD_TAGS="no_easytier"
           echo "Go 版本: $(go version)"
-          echo "正在编译架构: ${ARCH_SUFFIX}"
+          echo "正在编译架构: ${ARCH_SUFFIX} (tags: ${BUILD_TAGS})"
 
-          # 2. 核验第一梯队重型依赖是否已彻底脱离依赖图
-          BANNED_RE='jls-quic-go|jls-tls|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|mipstack|enfein/mieru|metacubex/ssh'
-          REMAINING=$(go list -deps . | grep -E "${BANNED_RE}" || true)
+          # 2. 核验第一梯队及 EasyTier / wazero 是否已彻底脱离依赖图
+          BANNED_RE='jls-quic-go|jls-tls|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|mipstack|enfein/mieru|metacubex/ssh|easytier/easytier|metacubex/wazero'
+          REMAINING=$(go list -deps -tags "${BUILD_TAGS}" . | grep -E "${BANNED_RE}" || true)
           if [ -n "${REMAINING}" ]; then
             echo "::warning::仍检测到残留的重型依赖:"
             echo "${REMAINING}"
-            go list -deps -f '{{.ImportPath}} -> {{.Imports}}' . | grep -E "${BANNED_RE}" || true
+            go list -deps -tags "${BUILD_TAGS}" -f '{{.ImportPath}} -> {{.Imports}}' . | grep -E "${BANNED_RE}" || true
           else
-            echo "依赖核验通过：已彻底剔除全部第一梯队重型依赖。"
+            echo "依赖核验通过：已彻底剔除全部第一梯队重型依赖、easytier 与 wazero。"
           fi
 
-          # 3. 编译二进制文件（Go 1.22 + 默认内联性能 + 不含 with_gvisor + 第一梯队已裁剪）
-          go build -trimpath \
+          # 2.5 只读排查 gopacket 的外部引入链（仅打印非 gopacket 自身的调用方）
+          echo "=== gopacket 外部引入链排查 ==="
+          go list -deps -tags "${BUILD_TAGS}" -f '{{.ImportPath}} -> {{.Imports}}' . | grep 'gopacket' | grep -v '^github.com/metacubex/gopacket' || echo "未检测到 gopacket 依赖"
+
+          # 3. 编译二进制文件（Go 1.22 + 默认内联性能 + no_easytier + 不含 with_gvisor + 第一梯队已裁剪）
+          go build -trimpath -tags "${BUILD_TAGS}" \
             -ldflags="-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=${MIHOMO_VERSION}" \
             -o clash.raw .
 
           RAW_SIZE=$(du -h clash.raw | cut -f1)
           echo "编译完成，原始体积: ${RAW_SIZE} ($(stat -c%s clash.raw) bytes)"
 
-          # 3.5 按包统计 clash.raw 体积 Top 20（先写入临时脚本避免 stdin 管道冲突，统计完立即删除）
+          # 3.5 按包统计 clash.raw 体积 Top 20（同步带上 -tags 复用缓存并匹配真实产物）
           STAT_PY="$(mktemp)"
           cat <<'PY' > "${STAT_PY}"
           import re, sys
@@ -546,7 +551,7 @@ jobs:
               print(f"{idx:2d}. {sz/1024:8.1f} KiB ({pct:5.2f}%)  {name}")
           PY
           {
-            go build -trimpath \
+            go build -trimpath -tags "${BUILD_TAGS}" \
               -ldflags="-buildid= -X github.com/metacubex/mihomo/constant.Version=${MIHOMO_VERSION}" \
               -o clash.sym . && \
             go tool nm -size clash.sym | python3 "${STAT_PY}"
@@ -641,6 +646,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "No changes to commit"
           else
-            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (Go 1.22 + UPX 5.3.1 + Tier1-Pruned)"
+            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (Go 1.22 + UPX 5.3.1 + Tier1-Pruned + no_easytier)"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
