@@ -1,7 +1,7 @@
 name: Compile, Compress and Push Meta Core
 
 env:
-  MIHOMO_VERSION: v1.19.35
+  MIHOMO_VERSION: v1.19.34 # 如需最新小版可直接改为 v1.19.35
   UPX_VERSION: 5.3.1
 
 on:
@@ -82,8 +82,20 @@ jobs:
           	"strings"
           )
 
-          // openvpn 在 v1.19.30 中直接依赖 wireguard.go 的 newIPStack 与 mipstack，必须随第一梯队联动裁剪
+          // 在 parser.go 中重定向为 Reject（并在 listener/ 中清理入站分支）的第一批目标
           var targets = map[string]bool{
+          	"shadowquic": true,
+          	"zerotier":   true,
+          	"wireguard":  true,
+          	"masque":     true,
+          	"mieru":      true,
+          	"ssh":        true,
+          	"openvpn":    true,
+          	"easytier":   true,
+          }
+
+          // 物理删除实现文件的目标（easytier 交由官方 -tags no_easytier 处理，不手删源码文件）
+          var fileTargets = map[string]bool{
           	"shadowquic": true,
           	"zerotier":   true,
           	"wireguard":  true,
@@ -101,6 +113,7 @@ jobs:
           	"/listener/mieru",
           	"/listener/ssh",
           	"/listener/openvpn",
+          	"/listener/easytier",
           	"/transport/shadowquic",
           	"/transport/zerotier",
           	"/transport/wireguard",
@@ -108,8 +121,8 @@ jobs:
           	"/transport/mieru",
           	"/transport/ssh",
           	"/transport/openvpn",
+          	"/transport/easytier",
           	"github.com/metacubex/jls-quic-go",
-          	"github.com/metacubex/jls-tls",
           	"github.com/metacubex/zerotier-go",
           	"github.com/metacubex/wireguard-go",
           	"github.com/metacubex/amneziawg-go",
@@ -117,6 +130,7 @@ jobs:
           	"github.com/metacubex/connect-ip-go",
           	"github.com/enfein/mieru",
           	"github.com/metacubex/ssh",
+          	"github.com/easytier/easytier",
           }
 
           var (
@@ -313,10 +327,10 @@ jobs:
           		return false
           	}
           	stem := strings.TrimSuffix(strings.ToLower(filename), ".go")
-          	if targets[stem] {
+          	if fileTargets[stem] {
           		return true
           	}
-          	for t := range targets {
+          	for t := range fileTargets {
           		if strings.HasPrefix(stem, t+"_") {
           			return true
           		}
@@ -358,7 +372,7 @@ jobs:
           	}
           	fmt.Println("已重定向出站协议:", outbounds)
 
-          	// 2. 清理 listener/ 下对应的入站解析分支（如 mieru、shadowquic）
+          	// 2. 清理 listener/ 下对应的入站解析分支
           	var inboundLogs []string
           	listenerRoot := filepath.Join(repoDir, "listener")
           	err = filepath.WalkDir(listenerRoot, func(path string, d fs.DirEntry, walkErr error) error {
@@ -453,22 +467,23 @@ jobs:
             ARCH_SUFFIX="${ARCH_SUFFIX}-${GOMIPS}"
           fi
 
+          BUILD_TAGS="no_easytier"
           echo "Go 版本: $(go version)"
-          echo "正在编译架构: ${ARCH_SUFFIX}"
+          echo "正在编译架构: ${ARCH_SUFFIX} (tags: ${BUILD_TAGS})"
 
-          # 2. 核验第一梯队重型依赖是否已彻底脱离依赖图
-          BANNED_RE='jls-quic-go|jls-tls|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|mipstack|enfein/mieru|metacubex/ssh'
-          REMAINING=$(go list -deps . | grep -E "${BANNED_RE}" || true)
+          # 2. 核验第一梯队及 EasyTier / wazero 是否已彻底脱离依赖图（保留 jls-tls 与 sing-tun 所需 mipstack）
+          BANNED_RE='jls-quic-go|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|enfein/mieru|metacubex/ssh|easytier/easytier|metacubex/wazero'
+          REMAINING=$(go list -deps -tags "${BUILD_TAGS}" . | grep -E "${BANNED_RE}" || true)
           if [ -n "${REMAINING}" ]; then
             echo "::warning::仍检测到残留的重型依赖:"
             echo "${REMAINING}"
-            go list -deps -f '{{.ImportPath}} -> {{.Imports}}' . | grep -E "${BANNED_RE}" || true
+            go list -deps -tags "${BUILD_TAGS}" -f '{{.ImportPath}} -> {{.Imports}}' . | grep -E "${BANNED_RE}" || true
           else
-            echo "依赖核验通过：已彻底剔除全部第一梯队重型依赖。"
+            echo "依赖核验通过：已彻底剔除第一梯队重型依赖、easytier-go 与 wazero。"
           fi
 
-          # 3. 编译二进制文件（Go 1.22 + 默认内联性能 + 不含 with_gvisor + 第一梯队已裁剪）
-          go build -trimpath \
+          # 3. 编译二进制文件（Go 1.22 + 默认内联性能 + no_easytier + 不含 with_gvisor + 第一梯队已裁剪）
+          go build -trimpath -tags "${BUILD_TAGS}" \
             -ldflags="-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=${MIHOMO_VERSION}" \
             -o clash.raw .
 
@@ -561,6 +576,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "No changes to commit"
           else
-            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (Go 1.22 + UPX 5.3.1 + Tier1-Pruned)"
+            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (Go 1.22 + UPX 5.3.1 + Tier1 + no_easytier)"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
