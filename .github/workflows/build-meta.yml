@@ -1,7 +1,7 @@
 name: Compile, Compress and Push Meta Core
 
 env:
-  MIHOMO_VERSION: v1.19.34 # 如需最新小版可直接改为 v1.19.35
+  MIHOMO_VERSION: v1.19.31 # 如需分析新版，直接改为 v1.19.34 或 v1.19.35
   UPX_VERSION: 5.3.1
 
 on:
@@ -82,20 +82,8 @@ jobs:
           	"strings"
           )
 
-          // 在 parser.go 中重定向为 Reject（并在 listener/ 中清理入站分支）的第一批目标
+          // openvpn 在 v1.19.30 中直接依赖 wireguard.go 的 newIPStack 与 mipstack，必须随第一梯队联动裁剪
           var targets = map[string]bool{
-          	"shadowquic": true,
-          	"zerotier":   true,
-          	"wireguard":  true,
-          	"masque":     true,
-          	"mieru":      true,
-          	"ssh":        true,
-          	"openvpn":    true,
-          	"easytier":   true,
-          }
-
-          // 物理删除实现文件的目标（easytier 交由官方 -tags no_easytier 处理，不手删源码文件）
-          var fileTargets = map[string]bool{
           	"shadowquic": true,
           	"zerotier":   true,
           	"wireguard":  true,
@@ -113,7 +101,6 @@ jobs:
           	"/listener/mieru",
           	"/listener/ssh",
           	"/listener/openvpn",
-          	"/listener/easytier",
           	"/transport/shadowquic",
           	"/transport/zerotier",
           	"/transport/wireguard",
@@ -121,8 +108,8 @@ jobs:
           	"/transport/mieru",
           	"/transport/ssh",
           	"/transport/openvpn",
-          	"/transport/easytier",
           	"github.com/metacubex/jls-quic-go",
+          	"github.com/metacubex/jls-tls",
           	"github.com/metacubex/zerotier-go",
           	"github.com/metacubex/wireguard-go",
           	"github.com/metacubex/amneziawg-go",
@@ -130,7 +117,6 @@ jobs:
           	"github.com/metacubex/connect-ip-go",
           	"github.com/enfein/mieru",
           	"github.com/metacubex/ssh",
-          	"github.com/easytier/easytier",
           }
 
           var (
@@ -327,10 +313,10 @@ jobs:
           		return false
           	}
           	stem := strings.TrimSuffix(strings.ToLower(filename), ".go")
-          	if fileTargets[stem] {
+          	if targets[stem] {
           		return true
           	}
-          	for t := range fileTargets {
+          	for t := range targets {
           		if strings.HasPrefix(stem, t+"_") {
           			return true
           		}
@@ -372,7 +358,7 @@ jobs:
           	}
           	fmt.Println("已重定向出站协议:", outbounds)
 
-          	// 2. 清理 listener/ 下对应的入站解析分支
+          	// 2. 清理 listener/ 下对应的入站解析分支（如 mieru、shadowquic）
           	var inboundLogs []string
           	listenerRoot := filepath.Join(repoDir, "listener")
           	err = filepath.WalkDir(listenerRoot, func(path string, d fs.DirEntry, walkErr error) error {
@@ -467,28 +453,105 @@ jobs:
             ARCH_SUFFIX="${ARCH_SUFFIX}-${GOMIPS}"
           fi
 
-          BUILD_TAGS="no_easytier"
           echo "Go 版本: $(go version)"
-          echo "正在编译架构: ${ARCH_SUFFIX} (tags: ${BUILD_TAGS})"
+          echo "正在编译架构: ${ARCH_SUFFIX}"
 
-          # 2. 核验第一梯队及 EasyTier / wazero 是否已彻底脱离依赖图（保留 jls-tls 与 sing-tun 所需 mipstack）
-          BANNED_RE='jls-quic-go|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|enfein/mieru|metacubex/ssh|easytier/easytier|metacubex/wazero'
-          REMAINING=$(go list -deps -tags "${BUILD_TAGS}" . | grep -E "${BANNED_RE}" || true)
+          # 2. 核验第一梯队重型依赖是否已彻底脱离依赖图
+          BANNED_RE='jls-quic-go|jls-tls|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|mipstack|enfein/mieru|metacubex/ssh'
+          REMAINING=$(go list -deps . | grep -E "${BANNED_RE}" || true)
           if [ -n "${REMAINING}" ]; then
             echo "::warning::仍检测到残留的重型依赖:"
             echo "${REMAINING}"
-            go list -deps -tags "${BUILD_TAGS}" -f '{{.ImportPath}} -> {{.Imports}}' . | grep -E "${BANNED_RE}" || true
+            go list -deps -f '{{.ImportPath}} -> {{.Imports}}' . | grep -E "${BANNED_RE}" || true
           else
-            echo "依赖核验通过：已彻底剔除第一梯队重型依赖、easytier-go 与 wazero。"
+            echo "依赖核验通过：已彻底剔除全部第一梯队重型依赖。"
           fi
 
-          # 3. 编译二进制文件（Go 1.22 + 默认内联性能 + no_easytier + 不含 with_gvisor + 第一梯队已裁剪）
-          go build -trimpath -tags "${BUILD_TAGS}" \
+          # 3. 编译二进制文件（Go 1.22 + 默认内联性能 + 不含 with_gvisor + 第一梯队已裁剪）
+          go build -trimpath \
             -ldflags="-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=${MIHOMO_VERSION}" \
             -o clash.raw .
 
           RAW_SIZE=$(du -h clash.raw | cut -f1)
-          echo "编译完成，原始体积: ${RAW_SIZE} ($(stat -c%s clash.raw) bytes)，开始执行 UPX 极限压缩..."
+          echo "编译完成，原始体积: ${RAW_SIZE} ($(stat -c%s clash.raw) bytes)"
+
+          # 3.5 按包统计 clash.raw 体积 Top 20（复用缓存重链接保留符号表的临时文件，统计完立即删除）
+          {
+            go build -trimpath \
+              -ldflags="-buildid= -X github.com/metacubex/mihomo/constant.Version=${MIHOMO_VERSION}" \
+              -o clash.sym . && \
+            go tool nm -size clash.sym | python3 - <<'PY'
+          import re, sys
+          from collections import defaultdict
+
+          def extract_pkg(sym: str) -> str:
+              for prefix in ("type:.eq.", "type:.hash.", "type:*", "type:"):
+                  if sym.startswith(prefix):
+                      sym = sym[len(prefix):].lstrip("*")
+                      break
+              if sym.startswith("go:itab."):
+                  return "[go:itab]"
+              if sym.startswith("go:"):
+                  return "[go:runtime/meta]"
+              bracket = sym.find("[")
+              if bracket != -1:
+                  sym = sym[:bracket]
+              slash = sym.rfind("/")
+              if slash != -1:
+                  prefix = sym[:slash + 1]
+                  rest = sym[slash + 1:]
+                  m = re.match(r'^([^.]+(?:\.v\d+)?)\.', rest)
+                  if m:
+                      return prefix + m.group(1)
+                  dot = rest.find(".")
+                  return prefix + (rest[:dot] if dot != -1 else rest)
+              dot = sym.find(".")
+              return sym[:dot] if dot != -1 else sym
+
+          def extract_mod(pkg: str) -> str:
+              if pkg.startswith("["):
+                  return pkg
+              parts = pkg.split("/")
+              if parts[0] in ("github.com", "gitlab.com", "golang.org", "go.yaml.in") and len(parts) >= 3:
+                  return "/".join(parts[:3])
+              if "." in parts[0] and len(parts) >= 2:
+                  return "/".join(parts[:2])
+              return parts[0]
+
+          pkg_sizes = defaultdict(int)
+          mod_sizes = defaultdict(int)
+          total = 0
+
+          for line in sys.stdin:
+              parts = line.split(None, 3)
+              if len(parts) != 4:
+                  continue
+              _, size_s, sym_type, sym = parts
+              if sym_type in ("B", "b", "U", "u"):
+                  continue
+              try:
+                  size = int(size_s)
+              except ValueError:
+                  continue
+              pkg = extract_pkg(sym)
+              pkg_sizes[pkg] += size
+              mod_sizes[extract_mod(pkg)] += size
+              total += size
+
+          print(f"=== 按包统计 clash.raw 符号体积 Top 20（不含 BSS，统计总量 {total/1024/1024:.2f} MiB）===")
+          for idx, (name, sz) in enumerate(sorted(pkg_sizes.items(), key=lambda x: -x[1])[:20], 1):
+              pct = (sz / total * 100) if total else 0.0
+              print(f"{idx:2d}. {sz/1024:8.1f} KiB ({pct:5.2f}%)  {name}")
+
+          print(f"\n=== 按模块/顶层库聚合 Top 15 ===")
+          for idx, (name, sz) in enumerate(sorted(mod_sizes.items(), key=lambda x: -x[1])[:15], 1):
+              pct = (sz / total * 100) if total else 0.0
+              print(f"{idx:2d}. {sz/1024:8.1f} KiB ({pct:5.2f}%)  {name}")
+          PY
+          } || echo "::warning::Top 20 体积统计跳过，不影响后续压缩打包"
+          rm -f clash.sym
+
+          echo "开始执行 UPX 极限压缩..."
 
           # 4. UPX 5.3.1 极限压缩（独立输出文件 + 超时强杀兜底 + 实际命中策略记录）
           rm -f clash.upx
@@ -576,6 +639,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "No changes to commit"
           else
-            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (Go 1.22 + UPX 5.3.1 + Tier1 + no_easytier)"
+            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (Go 1.22 + UPX 5.3.1 + Tier1-Pruned)"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
