@@ -51,7 +51,7 @@ jobs:
           check-latest: true
           cache: false
 
-      - name: Prune Tier-1 Protocols (Go AST)
+      - name: Prune Tier-1 & Hysteria v1 Protocols (Go AST)
         run: |
           set -euo pipefail
           TMP_DIR="$(mktemp -d)"
@@ -82,7 +82,7 @@ jobs:
           	"strings"
           )
 
-          // openvpn 依赖 wireguard.go 的 newIPStack 与 mipstack，必须随第一梯队联动裁剪
+          // 第一梯队 + Hysteria v1（精确匹配 "hysteria"，不会误伤 "hysteria2"）
           var targets = map[string]bool{
           	"shadowquic": true,
           	"zerotier":   true,
@@ -91,8 +91,11 @@ jobs:
           	"mieru":      true,
           	"ssh":        true,
           	"openvpn":    true,
+          	"hysteria":   true,
           }
 
+          // 注意：切勿加入 "/listener/hysteria" 或 "/transport/hysteria" 裸子串，避免误杀 hysteria2；
+          // hysteria v1 的无用导入交由 pruneUnusedImports 按包名精确清理。
           var bannedImportSubstrs = []string{
           	"/listener/shadowquic",
           	"/listener/zerotier",
@@ -117,6 +120,7 @@ jobs:
           	"github.com/metacubex/connect-ip-go",
           	"github.com/enfein/mieru",
           	"github.com/metacubex/ssh",
+          	"github.com/metacubex/gopacket",
           }
 
           var (
@@ -358,7 +362,7 @@ jobs:
           	}
           	fmt.Println("已重定向出站协议:", outbounds)
 
-          	// 2. 清理 listener/ 下对应的入站解析分支（如 mieru、shadowquic）
+          	// 2. 清理 listener/ 下对应的入站解析分支
           	var inboundLogs []string
           	listenerRoot := filepath.Join(repoDir, "listener")
           	err = filepath.WalkDir(listenerRoot, func(path string, d fs.DirEntry, walkErr error) error {
@@ -457,22 +461,22 @@ jobs:
           echo "Go 版本: $(go version)"
           echo "正在编译架构: ${ARCH_SUFFIX} (tags: ${BUILD_TAGS})"
 
-          # 2. 核验第一梯队及 EasyTier / wazero 是否已彻底脱离依赖图
-          BANNED_RE='jls-quic-go|jls-tls|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|mipstack|enfein/mieru|metacubex/ssh|easytier/easytier|metacubex/wazero'
+          # 1.5 防误伤断言：确认 Hysteria2 完整保留
+          test -f adapter/outbound/hysteria2.go || { echo "::error::adapter/outbound/hysteria2.go 缺失，已中止"; exit 1; }
+          grep -q '"hysteria2"' adapter/parser.go || { echo "::error::adapter/parser.go 中未检测到 hysteria2 分支，已中止"; exit 1; }
+
+          # 2. 核验第一梯队、EasyTier/wazero 与 gopacket 是否已彻底脱离依赖图（主动保留 jls-tls 与 sing-tun 所需 mipstack）
+          BANNED_RE='jls-quic-go|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|enfein/mieru|metacubex/ssh|easytier/easytier|metacubex/wazero|metacubex/gopacket'
           REMAINING=$(go list -deps -tags "${BUILD_TAGS}" . | grep -E "${BANNED_RE}" || true)
           if [ -n "${REMAINING}" ]; then
             echo "::warning::仍检测到残留的重型依赖:"
             echo "${REMAINING}"
             go list -deps -tags "${BUILD_TAGS}" -f '{{.ImportPath}} -> {{.Imports}}' . | grep -E "${BANNED_RE}" || true
           else
-            echo "依赖核验通过：已彻底剔除全部第一梯队重型依赖、easytier 与 wazero。"
+            echo "依赖核验通过：已彻底剔除第一梯队重型依赖、easytier/wazero 与 gopacket。"
           fi
 
-          # 2.5 只读排查 gopacket 的外部引入链（仅打印非 gopacket 自身的调用方）
-          echo "=== gopacket 外部引入链排查 ==="
-          go list -deps -tags "${BUILD_TAGS}" -f '{{.ImportPath}} -> {{.Imports}}' . | grep 'gopacket' | grep -v '^github.com/metacubex/gopacket' || echo "未检测到 gopacket 依赖"
-
-          # 3. 编译二进制文件（Go 1.22 + 默认内联性能 + no_easytier + 不含 with_gvisor + 第一梯队已裁剪）
+          # 3. 编译二进制文件（Go 1.22 + 默认内联性能 + no_easytier + 不含 with_gvisor + 第一梯队与 Hysteria v1 已裁剪）
           go build -trimpath -tags "${BUILD_TAGS}" \
             -ldflags="-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=${MIHOMO_VERSION}" \
             -o clash.raw .
@@ -646,6 +650,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "No changes to commit"
           else
-            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (Go 1.22 + UPX 5.3.1 + Tier1-Pruned + no_easytier)"
+            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (Go 1.22 + UPX 5.3.1 + Tier1+Hy1-Pruned + no_easytier)"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
