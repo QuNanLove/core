@@ -1,7 +1,7 @@
 name: Compile, Compress and Push Meta Core
 
 env:
-  MIHOMO_VERSION: v1.19.11 # 如需分析新版，直接改为 v1.19.34 或 v1.19.35
+  MIHOMO_VERSION: v1.19.31 # 如需分析对比新版，直接改为 v1.19.34 或 v1.19.35
   UPX_VERSION: 5.3.1
 
 on:
@@ -475,12 +475,9 @@ jobs:
           RAW_SIZE=$(du -h clash.raw | cut -f1)
           echo "编译完成，原始体积: ${RAW_SIZE} ($(stat -c%s clash.raw) bytes)"
 
-          # 3.5 按包统计 clash.raw 体积 Top 20（复用缓存重链接保留符号表的临时文件，统计完立即删除）
-          {
-            go build -trimpath \
-              -ldflags="-buildid= -X github.com/metacubex/mihomo/constant.Version=${MIHOMO_VERSION}" \
-              -o clash.sym . && \
-            go tool nm -size clash.sym | python3 - <<'PY'
+          # 3.5 按包统计 clash.raw 体积 Top 20（先写入临时脚本避免 stdin 管道冲突，统计完立即删除）
+          STAT_PY="$(mktemp)"
+          cat <<'PY' > "${STAT_PY}"
           import re, sys
           from collections import defaultdict
 
@@ -548,8 +545,13 @@ jobs:
               pct = (sz / total * 100) if total else 0.0
               print(f"{idx:2d}. {sz/1024:8.1f} KiB ({pct:5.2f}%)  {name}")
           PY
+          {
+            go build -trimpath \
+              -ldflags="-buildid= -X github.com/metacubex/mihomo/constant.Version=${MIHOMO_VERSION}" \
+              -o clash.sym . && \
+            go tool nm -size clash.sym | python3 "${STAT_PY}"
           } || echo "::warning::Top 20 体积统计跳过，不影响后续压缩打包"
-          rm -f clash.sym
+          rm -f clash.sym "${STAT_PY}"
 
           echo "开始执行 UPX 极限压缩..."
 
