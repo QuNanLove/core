@@ -72,529 +72,742 @@ jobs:
           package main
 
           import (
-          	"bytes"
-          	"fmt"
-          	"go/ast"
-          	"go/format"
-          	"go/parser"
-          	"go/token"
-          	"io/fs"
-          	"os"
-          	"path/filepath"
-          	"sort"
-          	"strconv"
-          	"strings"
+            "bytes"
+            "fmt"
+            "go/ast"
+            "go/format"
+            "go/parser"
+            "go/token"
+            "io/fs"
+            "os"
+            "path/filepath"
+            "sort"
+            "strconv"
+            "strings"
           )
 
           // Core pruning targets (emit WARN if missing in adapter/parser.go).
           // Retained protocols: vless, vmess, hysteria2, ss, trojan, tuic, http, socks5,
           // direct, reject, dns, compatible, pass.
           var coreTargets = map[string]bool{
-          	// Tier-1 heavy / VPN protocols
-          	"shadowquic": true,
-          	"zerotier":   true,
-          	"wireguard":  true,
-          	"masque":     true,
-          	"mieru":      true,
-          	"ssh":        true,
-          	"openvpn":    true,
-          	// Legacy Hysteria v1 (hysteria2 stays intact)
-          	"hysteria": true,
-          	// Tier-2 niche protocols + v1.19.36 Naive
-          	"naive":       true,
-          	"ssr":         true,
-          	"snell":       true,
-          	"sudoku":      true,
-          	"trusttunnel": true,
-          	"anytls":      true,
+            // Tier-1 heavy / VPN protocols
+            "shadowquic": true,
+            "zerotier":   true,
+            "wireguard":  true,
+            "masque":     true,
+            "mieru":      true,
+            "ssh":        true,
+            "openvpn":    true,
+            // Legacy Hysteria v1 (hysteria2 stays intact)
+            "hysteria": true,
+            // Tier-2 niche protocols + v1.19.36 Naive
+            "naive":       true,
+            "ssr":         true,
+            "snell":       true,
+            "sudoku":      true,
+            "trusttunnel": true,
+            "anytls":      true,
           }
 
           // Optional alias targets (pruned if present; no WARN if absent).
           var aliasTargets = map[string]bool{
-          	"tsudoku":      true,
-          	"shadowsocksr": true,
+            "tsudoku":      true,
+            "shadowsocksr": true,
           }
 
           // Extra file stems where filename differs from parser type string.
           // Strictly shadowsocksr (NEVER shadowsocks) to keep ss intact.
           var extraTargetFileStems = map[string]bool{
-          	"shadowsocksr": true,
+            "shadowsocksr": true,
           }
 
           // Banned import path segments (matched strictly on path boundaries).
           var bannedImportSubstrs = []string{
-          	"/listener/shadowquic",
-          	"/listener/zerotier",
-          	"/listener/wireguard",
-          	"/listener/masque",
-          	"/listener/mieru",
-          	"/listener/ssh",
-          	"/listener/openvpn",
-          	"/listener/hysteria",
-          	"/listener/naive",
-          	"/listener/ssr",
-          	"/listener/shadowsocksr",
-          	"/listener/snell",
-          	"/listener/sudoku",
-          	"/listener/trusttunnel",
-          	"/listener/anytls",
-          	"/transport/shadowquic",
-          	"/transport/zerotier",
-          	"/transport/wireguard",
-          	"/transport/masque",
-          	"/transport/mieru",
-          	"/transport/ssh",
-          	"/transport/openvpn",
-          	"/transport/hysteria",
-          	"/transport/naive",
-          	"/transport/ssr",
-          	"/transport/shadowsocksr",
-          	"/transport/snell",
-          	"/transport/sudoku",
-          	"/transport/trusttunnel",
-          	"/transport/anytls",
+            "/listener/shadowquic",
+            "/listener/zerotier",
+            "/listener/wireguard",
+            "/listener/masque",
+            "/listener/mieru",
+            "/listener/ssh",
+            "/listener/openvpn",
+            "/listener/hysteria",
+            "/listener/naive",
+            "/listener/ssr",
+            "/listener/shadowsocksr",
+            "/listener/snell",
+            "/listener/sudoku",
+            "/listener/trusttunnel",
+            "/listener/anytls",
+            "/transport/shadowquic",
+            "/transport/zerotier",
+            "/transport/wireguard",
+            "/transport/masque",
+            "/transport/mieru",
+            "/transport/ssh",
+            "/transport/openvpn",
+            "/transport/hysteria",
+            "/transport/naive",
+            "/transport/ssr",
+            "/transport/shadowsocksr",
+            "/transport/snell",
+            "/transport/sudoku",
+            "/transport/trusttunnel",
+            "/transport/anytls",
           }
 
           func isTarget(name string) bool {
-          	return coreTargets[name] || aliasTargets[name]
+            return coreTargets[name] || aliasTargets[name]
           }
 
           func isBannedImport(impPath string) bool {
-          	for _, sub := range bannedImportSubstrs {
-          		if strings.HasSuffix(impPath, sub) || strings.Contains(impPath, sub+"/") {
-          			return true
-          		}
-          	}
-          	return false
+            for _, sub := range bannedImportSubstrs {
+              if strings.HasSuffix(impPath, sub) || strings.Contains(impPath, sub+"/") {
+                return true
+              }
+            }
+            return false
+          }
+
+          func isVersionSegment(s string) bool {
+            if len(s) < 2 || s[0] != 'v' {
+              return false
+            }
+            for i := 1; i < len(s); i++ {
+              if s[i] < '0' || s[i] > '9' {
+                return false
+              }
+            }
+            return true
+          }
+
+          func importLocalName(is *ast.ImportSpec) (string, bool) {
+            if is.Name != nil {
+              if is.Name.Name == "_" || is.Name.Name == "." {
+                return "", false
+              }
+              return is.Name.Name, true
+            }
+            impPath, err := strconv.Unquote(is.Path.Value)
+            if err != nil || impPath == "" {
+              return "", false
+            }
+            parts := strings.Split(impPath, "/")
+            last := parts[len(parts)-1]
+            if len(parts) >= 2 && isVersionSegment(last) {
+              last = parts[len(parts)-2]
+            }
+            return last, true
+          }
+
+          func collectUsedPkgIdents(file *ast.File) map[string]bool {
+            used := map[string]bool{}
+            ast.Inspect(file, func(n ast.Node) bool {
+              if sel, ok := n.(*ast.SelectorExpr); ok {
+                if id, ok := sel.X.(*ast.Ident); ok {
+                  used[id.Name] = true
+                }
+              }
+              return true
+            })
+            return used
+          }
+
+          func nodeUsesAny(node ast.Node, bannedPkgs, removedFuncs map[string]bool) bool {
+            found := false
+            ast.Inspect(node, func(n ast.Node) bool {
+              if found {
+                return false
+              }
+              switch x := n.(type) {
+              case *ast.SelectorExpr:
+                if id, ok := x.X.(*ast.Ident); ok && bannedPkgs[id.Name] {
+                  found = true
+                  return false
+                }
+              case *ast.CallExpr:
+                if id, ok := x.Fun.(*ast.Ident); ok && removedFuncs[id.Name] {
+                  found = true
+                  return false
+                }
+              case *ast.KeyValueExpr:
+                if id, ok := x.Value.(*ast.Ident); ok && removedFuncs[id.Name] {
+                  found = true
+                  return false
+                }
+              }
+              return true
+            })
+            return found
           }
 
           func matchesTargetFile(filename string) bool {
-          	if !strings.HasSuffix(filename, ".go") || strings.HasSuffix(filename, "_test.go") {
-          		return false
-          	}
-          	stem := strings.TrimSuffix(strings.ToLower(filename), ".go")
-          	if isTarget(stem) || extraTargetFileStems[stem] {
-          		return true
-          	}
-          	for t := range coreTargets {
-          		if strings.HasPrefix(stem, t+"_") {
-          			return true
-          		}
-          	}
-          	for t := range aliasTargets {
-          		if strings.HasPrefix(stem, t+"_") {
-          			return true
-          		}
-          	}
-          	for t := range extraTargetFileStems {
-          		if strings.HasPrefix(stem, t+"_") {
-          			return true
-          		}
-          	}
-          	return false
+            if !strings.HasSuffix(filename, ".go") || strings.HasSuffix(filename, "_test.go") {
+              return false
+            }
+            stem := strings.TrimSuffix(strings.ToLower(filename), ".go")
+            if isTarget(stem) || extraTargetFileStems[stem] {
+              return true
+            }
+            for t := range coreTargets {
+              if strings.HasPrefix(stem, t+"_") {
+                return true
+              }
+            }
+            for t := range aliasTargets {
+              if strings.HasPrefix(stem, t+"_") {
+                return true
+              }
+            }
+            for t := range extraTargetFileStems {
+              if strings.HasPrefix(stem, t+"_") {
+                return true
+              }
+            }
+            return false
           }
 
           func hasGoEmbed(src []byte) bool {
-          	for _, line := range strings.Split(string(src), "\n") {
-          		if strings.HasPrefix(strings.TrimSpace(line), "//go:embed") {
-          			return true
-          		}
-          	}
-          	return false
+            for _, line := range strings.Split(string(src), "\n") {
+              if strings.HasPrefix(strings.TrimSpace(line), "//go:embed") {
+                return true
+              }
+            }
+            return false
           }
 
           func extractBuildHeaders(src []byte) string {
-          	var headers []string
-          	for _, line := range strings.Split(string(src), "\n") {
-          		trimmed := strings.TrimSpace(line)
-          		if strings.HasPrefix(trimmed, "package ") {
-          			break
-          		}
-          		if strings.HasPrefix(trimmed, "//go:build ") || strings.HasPrefix(trimmed, "// +build ") {
-          			headers = append(headers, line)
-          		}
-          	}
-          	if len(headers) == 0 {
-          		return ""
-          	}
-          	return strings.Join(headers, "\n") + "\n\n"
+            var headers []string
+            for _, line := range strings.Split(string(src), "\n") {
+              trimmed := strings.TrimSpace(line)
+              if strings.HasPrefix(trimmed, "package ") {
+                break
+              }
+              if strings.HasPrefix(trimmed, "//go:build ") || strings.HasPrefix(trimmed, "// +build ") {
+                headers = append(headers, line)
+              }
+            }
+            if len(headers) == 0 {
+              return ""
+            }
+            return strings.Join(headers, "\n") + "\n\n"
           }
 
           func writeFormattedAST(path string, src []byte, fset *token.FileSet, file *ast.File) error {
-          	if hasGoEmbed(src) {
-          		return fmt.Errorf("refusing to rewrite file containing //go:embed: %s", path)
-          	}
-          	var buf bytes.Buffer
-          	if err := format.Node(&buf, fset, file); err != nil {
-          		return fmt.Errorf("format %s: %w", path, err)
-          	}
-          	out := append([]byte(extractBuildHeaders(src)), buf.Bytes()...)
-          	return os.WriteFile(path, out, 0o644)
+            if hasGoEmbed(src) {
+              return fmt.Errorf("refusing to rewrite file containing //go:embed: %s", path)
+            }
+            var buf bytes.Buffer
+            if err := format.Node(&buf, fset, file); err != nil {
+              return fmt.Errorf("format %s: %w", path, err)
+            }
+            out := append([]byte(extractBuildHeaders(src)), buf.Bytes()...)
+            return os.WriteFile(path, out, 0o644)
+          }
+
+          func removeImportsByPred(file *ast.File, pred func(is *ast.ImportSpec, impPath string) bool) bool {
+            changed := false
+            var newDecls []ast.Decl
+            for _, decl := range file.Decls {
+              gd, ok := decl.(*ast.GenDecl)
+              if !ok || gd.Tok != token.IMPORT {
+                newDecls = append(newDecls, decl)
+                continue
+              }
+              var keptSpecs []ast.Spec
+              for _, spec := range gd.Specs {
+                is, ok := spec.(*ast.ImportSpec)
+                if !ok {
+                  keptSpecs = append(keptSpecs, spec)
+                  continue
+                }
+                impPath, err := strconv.Unquote(is.Path.Value)
+                if err == nil && pred(is, impPath) {
+                  changed = true
+                  continue
+                }
+                keptSpecs = append(keptSpecs, spec)
+              }
+              if len(keptSpecs) > 0 {
+                gd.Specs = keptSpecs
+                newDecls = append(newDecls, gd)
+              }
+            }
+            file.Decls = newDecls
+            return changed
           }
 
           func removeBannedImports(file *ast.File) bool {
-          	changed := false
-          	var newDecls []ast.Decl
-          	for _, decl := range file.Decls {
-          		gd, ok := decl.(*ast.GenDecl)
-          		if !ok || gd.Tok != token.IMPORT {
-          			newDecls = append(newDecls, decl)
-          			continue
-          		}
-          		var keptSpecs []ast.Spec
-          		for _, spec := range gd.Specs {
-          			is, ok := spec.(*ast.ImportSpec)
-          			if !ok {
-          				keptSpecs = append(keptSpecs, spec)
-          				continue
-          			}
-          			impPath, err := strconv.Unquote(is.Path.Value)
-          			if err == nil && isBannedImport(impPath) {
-          				changed = true
-          				continue
-          			}
-          			keptSpecs = append(keptSpecs, spec)
-          		}
-          		if len(keptSpecs) > 0 {
-          			gd.Specs = keptSpecs
-          			newDecls = append(newDecls, gd)
-          		}
-          	}
-          	file.Decls = newDecls
-          	return changed
+            return removeImportsByPred(file, func(_ *ast.ImportSpec, impPath string) bool {
+              return isBannedImport(impPath)
+            })
           }
 
           func decodeNameStmt(val ast.Expr) ast.Stmt {
-          	return &ast.AssignStmt{
-          		Lhs: []ast.Expr{ast.NewIdent("_")},
-          		Tok: token.ASSIGN,
-          		Rhs: []ast.Expr{
-          			&ast.CallExpr{
-          				Fun: &ast.SelectorExpr{
-          					X:   ast.NewIdent("decoder"),
-          					Sel: ast.NewIdent("Decode"),
-          				},
-          				Args: []ast.Expr{
-          					&ast.CompositeLit{
-          						Type: &ast.MapType{
-          							Key:   ast.NewIdent("string"),
-          							Value: ast.NewIdent("any"),
-          						},
-          						Elts: []ast.Expr{
-          							&ast.KeyValueExpr{
-          								Key:   &ast.BasicLit{Kind: token.STRING, Value: `"name"`},
-          								Value: val,
-          							},
-          						},
-          					},
-          					ast.NewIdent("rejectOption"),
-          				},
-          			},
-          		},
-          	}
+            return &ast.AssignStmt{
+              Lhs: []ast.Expr{ast.NewIdent("_")},
+              Tok: token.ASSIGN,
+              Rhs: []ast.Expr{
+                &ast.CallExpr{
+                  Fun: &ast.SelectorExpr{
+                    X:   ast.NewIdent("decoder"),
+                    Sel: ast.NewIdent("Decode"),
+                  },
+                  Args: []ast.Expr{
+                    &ast.CompositeLit{
+                      Type: &ast.MapType{
+                        Key:   ast.NewIdent("string"),
+                        Value: ast.NewIdent("any"),
+                      },
+                      Elts: []ast.Expr{
+                        &ast.KeyValueExpr{
+                          Key:   &ast.BasicLit{Kind: token.STRING, Value: `"name"`},
+                          Value: val,
+                        },
+                      },
+                    },
+                    ast.NewIdent("rejectOption"),
+                  },
+                },
+              },
+            }
           }
 
-          // Pure token.NoPos AST nodes for graceful Reject fallback:
-          //   rejectOption := &outbound.RejectOption{BasicOption: basicOption}
-          //   if name, _ := mapping["name"].(string); name != "" {
-          //       _ = decoder.Decode(map[string]any{"name": name}, rejectOption)
-          //   } else {
-          //       _ = decoder.Decode(map[string]any{"name": "PRUNED"}, rejectOption)
-          //   }
-          //   proxy = outbound.NewRejectWithOption(*rejectOption)
+          // Pure token.NoPos AST nodes for graceful Reject fallback.
           func buildRejectBody() []ast.Stmt {
-          	return []ast.Stmt{
-          		&ast.AssignStmt{
-          			Lhs: []ast.Expr{ast.NewIdent("rejectOption")},
-          			Tok: token.DEFINE,
-          			Rhs: []ast.Expr{
-          				&ast.UnaryExpr{
-          					Op: token.AND,
-          					X: &ast.CompositeLit{
-          						Type: &ast.SelectorExpr{
-          							X:   ast.NewIdent("outbound"),
-          							Sel: ast.NewIdent("RejectOption"),
-          						},
-          						Elts: []ast.Expr{
-          							&ast.KeyValueExpr{
-          								Key:   ast.NewIdent("BasicOption"),
-          								Value: ast.NewIdent("basicOption"),
-          							},
-          						},
-          					},
-          				},
-          			},
-          		},
-          		&ast.IfStmt{
-          			Init: &ast.AssignStmt{
-          				Lhs: []ast.Expr{ast.NewIdent("name"), ast.NewIdent("_")},
-          				Tok: token.DEFINE,
-          				Rhs: []ast.Expr{
-          					&ast.TypeAssertExpr{
-          						X: &ast.IndexExpr{
-          							X:     ast.NewIdent("mapping"),
-          							Index: &ast.BasicLit{Kind: token.STRING, Value: `"name"`},
-          						},
-          						Type: ast.NewIdent("string"),
-          					},
-          				},
-          			},
-          			Cond: &ast.BinaryExpr{
-          				X:  ast.NewIdent("name"),
-          				Op: token.NEQ,
-          				Y:  &ast.BasicLit{Kind: token.STRING, Value: `""`},
-          			},
-          			Body: &ast.BlockStmt{
-          				List: []ast.Stmt{decodeNameStmt(ast.NewIdent("name"))},
-          			},
-          			Else: &ast.BlockStmt{
-          				List: []ast.Stmt{decodeNameStmt(&ast.BasicLit{Kind: token.STRING, Value: `"PRUNED"`})},
-          			},
-          		},
-          		&ast.AssignStmt{
-          			Lhs: []ast.Expr{ast.NewIdent("proxy")},
-          			Tok: token.ASSIGN,
-          			Rhs: []ast.Expr{
-          				&ast.CallExpr{
-          					Fun: &ast.SelectorExpr{
-          						X:   ast.NewIdent("outbound"),
-          						Sel: ast.NewIdent("NewRejectWithOption"),
-          					},
-          					Args: []ast.Expr{
-          						&ast.StarExpr{X: ast.NewIdent("rejectOption")},
-          					},
-          				},
-          			},
-          		},
-          	}
+            return []ast.Stmt{
+              &ast.AssignStmt{
+                Lhs: []ast.Expr{ast.NewIdent("rejectOption")},
+                Tok: token.DEFINE,
+                Rhs: []ast.Expr{
+                  &ast.UnaryExpr{
+                    Op: token.AND,
+                    X: &ast.CompositeLit{
+                      Type: &ast.SelectorExpr{
+                        X:   ast.NewIdent("outbound"),
+                        Sel: ast.NewIdent("RejectOption"),
+                      },
+                      Elts: []ast.Expr{
+                        &ast.KeyValueExpr{
+                          Key:   ast.NewIdent("BasicOption"),
+                          Value: ast.NewIdent("basicOption"),
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+              &ast.IfStmt{
+                Init: &ast.AssignStmt{
+                  Lhs: []ast.Expr{ast.NewIdent("name"), ast.NewIdent("_")},
+                  Tok: token.DEFINE,
+                  Rhs: []ast.Expr{
+                    &ast.TypeAssertExpr{
+                      X: &ast.IndexExpr{
+                        X:     ast.NewIdent("mapping"),
+                        Index: &ast.BasicLit{Kind: token.STRING, Value: `"name"`},
+                      },
+                      Type: ast.NewIdent("string"),
+                    },
+                  },
+                },
+                Cond: &ast.BinaryExpr{
+                  X:  ast.NewIdent("name"),
+                  Op: token.NEQ,
+                  Y:  &ast.BasicLit{Kind: token.STRING, Value: `""`},
+                },
+                Body: &ast.BlockStmt{
+                  List: []ast.Stmt{decodeNameStmt(ast.NewIdent("name"))},
+                },
+                Else: &ast.BlockStmt{
+                  List: []ast.Stmt{decodeNameStmt(&ast.BasicLit{Kind: token.STRING, Value: `"PRUNED"`})},
+                },
+              },
+              &ast.AssignStmt{
+                Lhs: []ast.Expr{ast.NewIdent("proxy")},
+                Tok: token.ASSIGN,
+                Rhs: []ast.Expr{
+                  &ast.CallExpr{
+                    Fun: &ast.SelectorExpr{
+                      X:   ast.NewIdent("outbound"),
+                      Sel: ast.NewIdent("NewRejectWithOption"),
+                    },
+                    Args: []ast.Expr{
+                      &ast.StarExpr{X: ast.NewIdent("rejectOption")},
+                    },
+                  },
+                },
+              },
+            }
           }
 
           func caseEndsWithFallthrough(cc *ast.CaseClause) bool {
-          	if len(cc.Body) == 0 {
-          		return false
-          	}
-          	br, ok := cc.Body[len(cc.Body)-1].(*ast.BranchStmt)
-          	return ok && br.Tok == token.FALLTHROUGH
+            if len(cc.Body) == 0 {
+              return false
+            }
+            br, ok := cc.Body[len(cc.Body)-1].(*ast.BranchStmt)
+            return ok && br.Tok == token.FALLTHROUGH
           }
 
           func pruneAdapterParser(path string) error {
-          	src, err := os.ReadFile(path)
-          	if err != nil {
-          		return err
-          	}
-          	fset := token.NewFileSet()
-          	file, err := parser.ParseFile(fset, path, src, 0)
-          	if err != nil {
-          		return err
-          	}
+            src, err := os.ReadFile(path)
+            if err != nil {
+              return err
+            }
+            fset := token.NewFileSet()
+            file, err := parser.ParseFile(fset, path, src, 0)
+            if err != nil {
+              return err
+            }
 
-          	hits := map[string]bool{}
-          	changed := false
+            hits := map[string]bool{}
+            changed := false
 
-          	ast.Inspect(file, func(n ast.Node) bool {
-          		sw, ok := n.(*ast.SwitchStmt)
-          		if !ok || sw.Body == nil {
-          			return true
-          		}
-          		var newList []ast.Stmt
-          		for _, stmt := range sw.Body.List {
-          			cc, ok := stmt.(*ast.CaseClause)
-          			if !ok || len(cc.List) == 0 {
-          				newList = append(newList, stmt)
-          				continue
-          			}
-          			var keptExprs, prunedExprs []ast.Expr
-          			for _, expr := range cc.List {
-          				bl, ok := expr.(*ast.BasicLit)
-          				if ok && bl.Kind == token.STRING {
-          					if val, err := strconv.Unquote(bl.Value); err == nil && isTarget(val) {
-          						prunedExprs = append(prunedExprs, expr)
-          						hits[val] = true
-          						continue
-          					}
-          				}
-          				keptExprs = append(keptExprs, expr)
-          			}
-          			if len(prunedExprs) == 0 {
-          				newList = append(newList, cc)
-          				continue
-          			}
-          			changed = true
-          			if len(keptExprs) == 0 {
-          				cc.Body = buildRejectBody()
-          				newList = append(newList, cc)
-          			} else {
-          				cc.List = keptExprs
-          				newList = append(newList, cc)
-          				newList = append(newList, &ast.CaseClause{
-          					List: prunedExprs,
-          					Body: buildRejectBody(),
-          				})
-          			}
-          		}
-          		sw.Body.List = newList
-          		return true
-          	})
+            ast.Inspect(file, func(n ast.Node) bool {
+              sw, ok := n.(*ast.SwitchStmt)
+              if !ok || sw.Body == nil {
+                return true
+              }
+              var newList []ast.Stmt
+              for _, stmt := range sw.Body.List {
+                cc, ok := stmt.(*ast.CaseClause)
+                if !ok || len(cc.List) == 0 {
+                  newList = append(newList, stmt)
+                  continue
+                }
+                var keptExprs, prunedExprs []ast.Expr
+                for _, expr := range cc.List {
+                  bl, ok := expr.(*ast.BasicLit)
+                  if ok && bl.Kind == token.STRING {
+                    if val, err := strconv.Unquote(bl.Value); err == nil && isTarget(val) {
+                      prunedExprs = append(prunedExprs, expr)
+                      hits[val] = true
+                      continue
+                    }
+                  }
+                  keptExprs = append(keptExprs, expr)
+                }
+                if len(prunedExprs) == 0 {
+                  newList = append(newList, cc)
+                  continue
+                }
+                changed = true
+                if len(keptExprs) == 0 {
+                  cc.Body = buildRejectBody()
+                  newList = append(newList, cc)
+                } else {
+                  cc.List = keptExprs
+                  newList = append(newList, cc)
+                  newList = append(newList, &ast.CaseClause{
+                    List: prunedExprs,
+                    Body: buildRejectBody(),
+                  })
+                }
+              }
+              sw.Body.List = newList
+              return true
+            })
 
-          	if removeBannedImports(file) {
-          		changed = true
-          	}
+            if removeBannedImports(file) {
+              changed = true
+            }
 
-          	var hitList, missedList []string
-          	for t := range hits {
-          		hitList = append(hitList, t)
-          	}
-          	for t := range coreTargets {
-          		if !hits[t] {
-          			missedList = append(missedList, t)
-          		}
-          	}
-          	sort.Strings(hitList)
-          	sort.Strings(missedList)
-          	fmt.Printf("adapter/parser.go redirected to Reject (%d): %s\n", len(hitList), strings.Join(hitList, ", "))
-          	if len(missedList) > 0 {
-          		fmt.Printf("WARN: core targets not matched in adapter/parser.go: %s\n", strings.Join(missedList, ", "))
-          	}
-          	if !changed {
-          		return fmt.Errorf("no targets redirected in %s", path)
-          	}
-          	return writeFormattedAST(path, src, fset, file)
+            var hitList, missedList []string
+            for t := range hits {
+              hitList = append(hitList, t)
+            }
+            for t := range coreTargets {
+              if !hits[t] {
+                missedList = append(missedList, t)
+              }
+            }
+            sort.Strings(hitList)
+            sort.Strings(missedList)
+            fmt.Printf("adapter/parser.go redirected to Reject (%d): %s\n", len(hitList), strings.Join(hitList, ", "))
+            if len(missedList) > 0 {
+              fmt.Printf("WARN: core targets not matched in adapter/parser.go: %s\n", strings.Join(missedList, ", "))
+            }
+            if !changed {
+              return fmt.Errorf("no targets redirected in %s", path)
+            }
+            return writeFormattedAST(path, src, fset, file)
           }
 
           func pruneListenerDir(root string) error {
-          	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-          		if err != nil {
-          			return err
-          		}
-          		if d.IsDir() {
-          			base := strings.ToLower(d.Name())
-          			if path != root && (isTarget(base) || extraTargetFileStems[base]) {
-          				return filepath.SkipDir
-          			}
-          			return nil
-          		}
-          		if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
-          			return nil
-          		}
+            return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+              if err != nil {
+                return err
+              }
+              if d.IsDir() {
+                base := strings.ToLower(d.Name())
+                if path != root && (isTarget(base) || extraTargetFileStems[base]) {
+                  return filepath.SkipDir
+                }
+                return nil
+              }
+              if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+                return nil
+              }
 
-          		src, err := os.ReadFile(path)
-          		if err != nil {
-          			return err
-          		}
-          		fset := token.NewFileSet()
-          		file, err := parser.ParseFile(fset, path, src, 0)
-          		if err != nil {
-          			return err
-          		}
+              src, err := os.ReadFile(path)
+              if err != nil {
+                return err
+              }
+              fset := token.NewFileSet()
+              file, err := parser.ParseFile(fset, path, src, 0)
+              if err != nil {
+                return err
+              }
 
-          		changed := false
-          		var walkErr error
-          		var removedCases []string
+              changed := false
+              var walkErr error
+              var removedCases []string
 
-          		ast.Inspect(file, func(n ast.Node) bool {
-          			if walkErr != nil {
-          				return false
-          			}
-          			sw, ok := n.(*ast.SwitchStmt)
-          			if !ok || sw.Body == nil {
-          				return true
-          			}
-          			var newList []ast.Stmt
-          			for _, stmt := range sw.Body.List {
-          				cc, ok := stmt.(*ast.CaseClause)
-          				if !ok || len(cc.List) == 0 {
-          					newList = append(newList, stmt)
-          					continue
-          				}
-          				var keptExprs []ast.Expr
-          				var matched []string
-          				for _, expr := range cc.List {
-          					bl, ok := expr.(*ast.BasicLit)
-          					if ok && bl.Kind == token.STRING {
-          						if val, err := strconv.Unquote(bl.Value); err == nil && isTarget(val) {
-          							matched = append(matched, val)
-          							continue
-          						}
-          					}
-          					keptExprs = append(keptExprs, expr)
-          				}
-          				if len(matched) == 0 {
-          					newList = append(newList, cc)
-          					continue
-          				}
-          				changed = true
-          				removedCases = append(removedCases, matched...)
-          				if len(keptExprs) == 0 {
-          					if len(newList) > 0 {
-          						if prev, ok := newList[len(newList)-1].(*ast.CaseClause); ok && caseEndsWithFallthrough(prev) {
-          							walkErr = fmt.Errorf("unsafe fallthrough before removed case %v in %s", matched, path)
-          							return false
-          						}
-          					}
-          					continue
-          				}
-          				cc.List = keptExprs
-          				newList = append(newList, cc)
-          			}
-          			sw.Body.List = newList
-          			return true
-          		})
+              ast.Inspect(file, func(n ast.Node) bool {
+                if walkErr != nil {
+                  return false
+                }
+                sw, ok := n.(*ast.SwitchStmt)
+                if !ok || sw.Body == nil {
+                  return true
+                }
+                var newList []ast.Stmt
+                for _, stmt := range sw.Body.List {
+                  cc, ok := stmt.(*ast.CaseClause)
+                  if !ok || len(cc.List) == 0 {
+                    newList = append(newList, stmt)
+                    continue
+                  }
+                  var keptExprs []ast.Expr
+                  var matched []string
+                  for _, expr := range cc.List {
+                    bl, ok := expr.(*ast.BasicLit)
+                    if ok && bl.Kind == token.STRING {
+                      if val, err := strconv.Unquote(bl.Value); err == nil && isTarget(val) {
+                        matched = append(matched, val)
+                        continue
+                      }
+                    }
+                    keptExprs = append(keptExprs, expr)
+                  }
+                  if len(matched) == 0 {
+                    newList = append(newList, cc)
+                    continue
+                  }
+                  changed = true
+                  removedCases = append(removedCases, matched...)
+                  if len(keptExprs) == 0 {
+                    if len(newList) > 0 {
+                      if prev, ok := newList[len(newList)-1].(*ast.CaseClause); ok && caseEndsWithFallthrough(prev) {
+                        walkErr = fmt.Errorf("unsafe fallthrough before removed case %v in %s", matched, path)
+                        return false
+                      }
+                    }
+                    continue
+                  }
+                  cc.List = keptExprs
+                  newList = append(newList, cc)
+                }
+                sw.Body.List = newList
+                return true
+              })
 
-          		if walkErr != nil {
-          			return walkErr
-          		}
-          		if removeBannedImports(file) {
-          			changed = true
-          		}
-          		if changed {
-          			sort.Strings(removedCases)
-          			fmt.Printf("Pruned listener cases in %s: %s\n", path, strings.Join(removedCases, ", "))
-          			return writeFormattedAST(path, src, fset, file)
-          		}
-          		return nil
-          	})
+              if walkErr != nil {
+                return walkErr
+              }
+              if removeBannedImports(file) {
+                changed = true
+              }
+              if changed {
+                sort.Strings(removedCases)
+                fmt.Printf("Pruned listener cases in %s: %s\n", path, strings.Join(removedCases, ", "))
+                return writeFormattedAST(path, src, fset, file)
+              }
+              return nil
+            })
           }
 
-          func removeProtocolFiles(dir string) error {
-          	entries, err := os.ReadDir(dir)
-          	if err != nil {
-          		return err
-          	}
-          	var removed []string
-          	for _, e := range entries {
-          		if e.IsDir() {
-          			continue
-          		}
-          		if matchesTargetFile(e.Name()) {
-          			full := filepath.Join(dir, e.Name())
-          			if err := os.Remove(full); err != nil {
-          				return err
-          			}
-          			removed = append(removed, full)
-          		}
-          	}
-          	sort.Strings(removed)
-          	fmt.Printf("Removed files in %s (%d): %s\n", dir, len(removed), strings.Join(removed, ", "))
-          	return nil
+          // Prune CLI keygen/helper references to banned protocol transports (e.g. transport/sudoku in component/generator/cmd.go).
+          func pruneGeneratorDir(root string) error {
+            if _, err := os.Stat(root); os.IsNotExist(err) {
+              return nil
+            }
+            return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+              if err != nil {
+                return err
+              }
+              if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+                return nil
+              }
+
+              src, err := os.ReadFile(path)
+              if err != nil {
+                return err
+              }
+              fset := token.NewFileSet()
+              file, err := parser.ParseFile(fset, path, src, 0)
+              if err != nil {
+                return err
+              }
+
+              bannedPkgs := map[string]bool{}
+              for _, imp := range file.Imports {
+                impPath, err := strconv.Unquote(imp.Path.Value)
+                if err == nil && isBannedImport(impPath) {
+                  if name, ok := importLocalName(imp); ok {
+                    bannedPkgs[name] = true
+                  }
+                }
+              }
+              if len(bannedPkgs) == 0 {
+                return nil
+              }
+
+              usedBefore := collectUsedPkgIdents(file)
+              removedFuncs := map[string]bool{}
+              changed := false
+
+              // Fixed-point removal of helper functions referencing banned protocol packages.
+              for {
+                progress := false
+                var keptDecls []ast.Decl
+                for _, decl := range file.Decls {
+                  fn, ok := decl.(*ast.FuncDecl)
+                  if ok && fn.Recv == nil && fn.Name.Name != "Main" && nodeUsesAny(fn, bannedPkgs, removedFuncs) {
+                    removedFuncs[fn.Name.Name] = true
+                    progress = true
+                    changed = true
+                    continue
+                  }
+                  keptDecls = append(keptDecls, decl)
+                }
+                file.Decls = keptDecls
+                if !progress {
+                  break
+                }
+              }
+
+              var walkErr error
+              ast.Inspect(file, func(n ast.Node) bool {
+                if walkErr != nil {
+                  return false
+                }
+                switch node := n.(type) {
+                case *ast.SwitchStmt:
+                  if node.Body == nil {
+                    return true
+                  }
+                  var newList []ast.Stmt
+                  for _, stmt := range node.Body.List {
+                    cc, ok := stmt.(*ast.CaseClause)
+                    if ok && len(cc.List) > 0 && nodeUsesAny(&ast.BlockStmt{List: cc.Body}, bannedPkgs, removedFuncs) {
+                      if len(newList) > 0 {
+                        if prev, ok := newList[len(newList)-1].(*ast.CaseClause); ok && caseEndsWithFallthrough(prev) {
+                          walkErr = fmt.Errorf("unsafe fallthrough before removed generator case in %s", path)
+                          return false
+                        }
+                      }
+                      changed = true
+                      continue
+                    }
+                    newList = append(newList, stmt)
+                  }
+                  node.Body.List = newList
+                case *ast.CompositeLit:
+                  var keptElts []ast.Expr
+                  for _, elt := range node.Elts {
+                    if kv, ok := elt.(*ast.KeyValueExpr); ok && nodeUsesAny(kv.Value, bannedPkgs, removedFuncs) {
+                      changed = true
+                      continue
+                    }
+                    keptElts = append(keptElts, elt)
+                  }
+                  node.Elts = keptElts
+                }
+                return true
+              })
+              if walkErr != nil {
+                return walkErr
+              }
+
+              if removeBannedImports(file) {
+                changed = true
+              }
+
+              // Clean up any other imports that became unused solely because of pruning.
+              usedAfter := collectUsedPkgIdents(file)
+              if removeImportsByPred(file, func(is *ast.ImportSpec, _ string) bool {
+                name, ok := importLocalName(is)
+                return ok && usedBefore[name] && !usedAfter[name]
+              }) {
+                changed = true
+              }
+
+              if changed {
+                var fnNames []string
+                for k := range removedFuncs {
+                  fnNames = append(fnNames, k)
+                }
+                sort.Strings(fnNames)
+                fmt.Printf("Pruned generator references in %s (removed funcs: %s)\n", path, strings.Join(fnNames, ", "))
+                return writeFormattedAST(path, src, fset, file)
+              }
+              return nil
+            })
+          }
+
+          func removeProtocolFiles(dir string, optional bool) error {
+            if optional {
+              if _, err := os.Stat(dir); os.IsNotExist(err) {
+                return nil
+              }
+            }
+            entries, err := os.ReadDir(dir)
+            if err != nil {
+              return err
+            }
+            var removed []string
+            for _, e := range entries {
+              if e.IsDir() {
+                continue
+              }
+              if matchesTargetFile(e.Name()) {
+                full := filepath.Join(dir, e.Name())
+                if err := os.Remove(full); err != nil {
+                  return err
+                }
+                removed = append(removed, full)
+              }
+            }
+            sort.Strings(removed)
+            fmt.Printf("Removed files in %s (%d): %s\n", dir, len(removed), strings.Join(removed, ", "))
+            return nil
           }
 
           func main() {
-          	if err := pruneAdapterParser("adapter/parser.go"); err != nil {
-          		fmt.Fprintf(os.Stderr, "ERROR pruneAdapterParser: %v\n", err)
-          		os.Exit(1)
-          	}
-          	if err := removeProtocolFiles("adapter/outbound"); err != nil {
-          		fmt.Fprintf(os.Stderr, "ERROR removeProtocolFiles(adapter/outbound): %v\n", err)
-          		os.Exit(1)
-          	}
-          	if err := removeProtocolFiles("listener/inbound"); err != nil {
-          		fmt.Fprintf(os.Stderr, "ERROR removeProtocolFiles(listener/inbound): %v\n", err)
-          		os.Exit(1)
-          	}
-          	if err := pruneListenerDir("listener"); err != nil {
-          		fmt.Fprintf(os.Stderr, "ERROR pruneListenerDir: %v\n", err)
-          		os.Exit(1)
-          	}
+            if err := pruneAdapterParser("adapter/parser.go"); err != nil {
+              fmt.Fprintf(os.Stderr, "ERROR pruneAdapterParser: %v\n", err)
+              os.Exit(1)
+            }
+            if err := removeProtocolFiles("adapter/outbound", false); err != nil {
+              fmt.Fprintf(os.Stderr, "ERROR removeProtocolFiles(adapter/outbound): %v\n", err)
+              os.Exit(1)
+            }
+            if err := removeProtocolFiles("listener/inbound", false); err != nil {
+              fmt.Fprintf(os.Stderr, "ERROR removeProtocolFiles(listener/inbound): %v\n", err)
+              os.Exit(1)
+            }
+            if err := removeProtocolFiles("listener/config", true); err != nil {
+              fmt.Fprintf(os.Stderr, "ERROR removeProtocolFiles(listener/config): %v\n", err)
+              os.Exit(1)
+            }
+            if err := pruneListenerDir("listener"); err != nil {
+              fmt.Fprintf(os.Stderr, "ERROR pruneListenerDir: %v\n", err)
+              os.Exit(1)
+            }
+            if err := pruneGeneratorDir("component/generator"); err != nil {
+              fmt.Fprintf(os.Stderr, "ERROR pruneGeneratorDir: %v\n", err)
+              os.Exit(1)
+            }
           }
           EOF
 
@@ -649,11 +862,12 @@ jobs:
           if [ -n "$LEAKED" ]; then
             echo "FATAL: banned dependencies leaked into build graph:"
             echo "$LEAKED"
-            while IFS= read -r pkg; do
-              [ -z "$pkg" ] && continue
-              echo "--- go mod why $pkg ---"
-              go mod why "$pkg" || true
-            done <<< "$LEAKED"
+            echo "--- Reverse Importers (Active Build Graph) ---"
+            go list -tags no_easytier -deps -f '{{.ImportPath}} => {{join .Imports " "}}' . \
+              | awk -v re="$BANNED_RE" '{
+                  split($0, a, " => ");
+                  if (a[1] !~ re && a[2] ~ re) print a[1] " => " a[2];
+                }' || true
             exit 1
           fi
           echo "依赖核验通过：无禁用重型/裁剪依赖残留。"
