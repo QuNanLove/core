@@ -61,7 +61,7 @@ jobs:
           cache: true
           cache-dependency-path: go.sum
 
-      - name: Prune Tier-1, Tier-2, Hysteria v1 & Naive Protocols (Go AST)
+      - name: Prune Protocols & Built-in yq Subcommand (Go AST)
         shell: bash
         run: |
           set -euo pipefail
@@ -168,6 +168,10 @@ jobs:
             return false
           }
 
+          func isYqImport(impPath string) bool {
+            return impPath == "github.com/metacubex/yq" || strings.HasPrefix(impPath, "github.com/metacubex/yq/")
+          }
+
           func isVersionSegment(s string) bool {
             if len(s) < 2 || s[0] != 'v' {
               return false
@@ -213,6 +217,9 @@ jobs:
           }
 
           func nodeUsesAny(node ast.Node, bannedPkgs, removedFuncs map[string]bool) bool {
+            if node == nil {
+              return false
+            }
             found := false
             ast.Inspect(node, func(n ast.Node) bool {
               if found {
@@ -238,6 +245,68 @@ jobs:
               return true
             })
             return found
+          }
+
+          func nodeHasStringLit(node ast.Node, target string) bool {
+            if node == nil {
+              return false
+            }
+            found := false
+            ast.Inspect(node, func(n ast.Node) bool {
+              if found {
+                return false
+              }
+              if bl, ok := n.(*ast.BasicLit); ok && bl.Kind == token.STRING {
+                if val, err := strconv.Unquote(bl.Value); err == nil && val == target {
+                  found = true
+                  return false
+                }
+              }
+              return true
+            })
+            return found
+          }
+
+          func nodeUsesYqOrIdents(node ast.Node, yqPkgs, removedIdents map[string]bool) bool {
+            if node == nil {
+              return false
+            }
+            found := false
+            ast.Inspect(node, func(n ast.Node) bool {
+              if found {
+                return false
+              }
+              switch x := n.(type) {
+              case *ast.SelectorExpr:
+                if id, ok := x.X.(*ast.Ident); ok && (yqPkgs[id.Name] || removedIdents[id.Name]) {
+                  found = true
+                  return false
+                }
+              case *ast.CallExpr:
+                if id, ok := x.Fun.(*ast.Ident); ok && removedIdents[id.Name] {
+                  found = true
+                  return false
+                }
+              case *ast.Ident:
+                if removedIdents[x.Name] {
+                  found = true
+                  return false
+                }
+              }
+              return true
+            })
+            return found
+          }
+
+          func buildPanicStmt(msg string) ast.Stmt {
+            return &ast.ExprStmt{
+              X: &ast.CallExpr{
+                Fun: ast.NewIdent("panic"),
+                Args: []ast.Expr{
+                  &ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(msg)},
+                },
+              },
+            }
           }
 
           func matchesTargetFile(filename string) bool {
@@ -666,7 +735,6 @@ jobs:
               removedFuncs := map[string]bool{}
               changed := false
 
-              // Fixed-point removal of helper functions referencing banned protocol packages.
               for {
                 progress := false
                 var keptDecls []ast.Decl
@@ -733,7 +801,6 @@ jobs:
                 changed = true
               }
 
-              // Clean up any other imports that became unused solely because of pruning.
               usedAfter := collectUsedPkgIdents(file)
               if removeImportsByPred(file, func(is *ast.ImportSpec, _ string) bool {
                 name, ok := importLocalName(is)
@@ -753,6 +820,242 @@ jobs:
               }
               return nil
             })
+          }
+
+          // Prune v1.19.36 built-in "mihomo yq" CLI subcommand (github.com/metacubex/yq).
+          func pruneYqFiles(root string) error {
+            const stubMsg = "yq subcommand is pruned in this minimal build"
+            prunedCount := 0
+
+            err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+              if err != nil {
+                return err
+              }
+              if d.IsDir() {
+                base := d.Name()
+                if base == ".git" || base == ".github" || base == "vendor" {
+                  return filepath.SkipDir
+                }
+                return nil
+              }
+              if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+                return nil
+              }
+
+              src, err := os.ReadFile(path)
+              if err != nil {
+                return err
+              }
+              if !bytes.Contains(src, []byte("github.com/metacubex/yq")) {
+                return nil
+              }
+
+              fset := token.NewFileSet()
+              file, err := parser.ParseFile(fset, path, src, 0)
+              if err != nil {
+                return err
+              }
+
+              yqPkgs := map[string]bool{}
+              hasYqImp := false
+              for _, imp := range file.Imports {
+                impPath, err := strconv.Unquote(imp.Path.Value)
+                if err == nil && isYqImport(impPath) {
+                  hasYqImp = true
+                  if name, ok := importLocalName(imp); ok {
+                    yqPkgs[name] = true
+                  }
+                }
+              }
+              if !hasYqImp {
+                return nil
+              }
+
+              usedBefore := collectUsedPkgIdents(file)
+              removedIdents := map[string]bool{}
+
+              // Step 1: Strip yq statements from init() safely (never panic in init).
+              for _, decl := range file.Decls {
+                fn, ok := decl.(*ast.FuncDecl)
+                if !ok || fn.Recv != nil || fn.Name.Name != "init" || fn.Body == nil {
+                  continue
+                }
+                var kept []ast.Stmt
+                for _, s := range fn.Body.List {
+                  if nodeUsesYqOrIdents(s, yqPkgs, nil) {
+                    continue
+                  }
+                  kept = append(kept, s)
+                }
+                fn.Body.List = kept
+              }
+
+              // Step 2: Stub targeted yq branches inside functions (switch case / if "yq" / FuncLit).
+              ast.Inspect(file, func(n ast.Node) bool {
+                switch node := n.(type) {
+                case *ast.SwitchStmt:
+                  if node.Body == nil {
+                    return true
+                  }
+                  for _, stmt := range node.Body.List {
+                    cc, ok := stmt.(*ast.CaseClause)
+                    if ok && len(cc.List) > 0 && nodeUsesYqOrIdents(&ast.BlockStmt{List: cc.Body}, yqPkgs, nil) {
+                      cc.Body = []ast.Stmt{buildPanicStmt(stubMsg)}
+                    }
+                  }
+                case *ast.IfStmt:
+                  if nodeHasStringLit(node.Cond, "yq") && nodeUsesYqOrIdents(node.Body, yqPkgs, nil) {
+                    node.Body.List = []ast.Stmt{buildPanicStmt(stubMsg)}
+                  }
+                case *ast.FuncLit:
+                  if !nodeUsesYqOrIdents(node.Type, yqPkgs, nil) && nodeUsesYqOrIdents(node.Body, yqPkgs, nil) {
+                    node.Body.List = []ast.Stmt{buildPanicStmt(stubMsg)}
+                    return false
+                  }
+                }
+                return true
+              })
+
+              // Step 3: Stub non-main/non-init helper functions whose bodies still reference yq.
+              for _, decl := range file.Decls {
+                fn, ok := decl.(*ast.FuncDecl)
+                if !ok || fn.Body == nil || (fn.Recv == nil && (fn.Name.Name == "main" || fn.Name.Name == "init")) {
+                  continue
+                }
+                sigUsesYq := (fn.Recv != nil && nodeUsesYqOrIdents(fn.Recv, yqPkgs, nil)) || nodeUsesYqOrIdents(fn.Type, yqPkgs, nil)
+                if !sigUsesYq && nodeUsesYqOrIdents(fn.Body, yqPkgs, nil) {
+                  fn.Body.List = []ast.Stmt{buildPanicStmt(stubMsg)}
+                }
+              }
+
+              // Step 4: Fixed-point cleanup of any remaining yq-typed decls/vars and their callers in this file.
+              for {
+                progress := false
+                var keptDecls []ast.Decl
+                for _, decl := range file.Decls {
+                  switch d := decl.(type) {
+                  case *ast.FuncDecl:
+                    if d.Recv == nil && d.Name.Name == "init" && d.Body != nil {
+                      var kept []ast.Stmt
+                      for _, s := range d.Body.List {
+                        if nodeUsesYqOrIdents(s, yqPkgs, removedIdents) {
+                          progress = true
+                          continue
+                        }
+                        kept = append(kept, s)
+                      }
+                      d.Body.List = kept
+                      keptDecls = append(keptDecls, d)
+                      continue
+                    }
+                    isMain := d.Recv == nil && d.Name.Name == "main"
+                    sigUses := (d.Recv != nil && nodeUsesYqOrIdents(d.Recv, yqPkgs, removedIdents)) || nodeUsesYqOrIdents(d.Type, yqPkgs, removedIdents)
+                    if !isMain && sigUses {
+                      removedIdents[d.Name.Name] = true
+                      progress = true
+                      continue
+                    }
+                    if !isMain && d.Body != nil && nodeUsesYqOrIdents(d.Body, yqPkgs, removedIdents) {
+                      d.Body.List = []ast.Stmt{buildPanicStmt(stubMsg)}
+                      progress = true
+                    }
+                    keptDecls = append(keptDecls, d)
+                  case *ast.GenDecl:
+                    if d.Tok == token.IMPORT {
+                      keptDecls = append(keptDecls, d)
+                      continue
+                    }
+                    var keptSpecs []ast.Spec
+                    for _, spec := range d.Specs {
+                      if nodeUsesYqOrIdents(spec, yqPkgs, removedIdents) {
+                        switch s := spec.(type) {
+                        case *ast.ValueSpec:
+                          for _, id := range s.Names {
+                            if id.Name != "_" {
+                              removedIdents[id.Name] = true
+                            }
+                          }
+                        case *ast.TypeSpec:
+                          if s.Name != nil && s.Name.Name != "_" {
+                            removedIdents[s.Name.Name] = true
+                          }
+                        }
+                        progress = true
+                        continue
+                      }
+                      keptSpecs = append(keptSpecs, spec)
+                    }
+                    if len(keptSpecs) > 0 {
+                      d.Specs = keptSpecs
+                      keptDecls = append(keptDecls, d)
+                    }
+                  default:
+                    keptDecls = append(keptDecls, decl)
+                  }
+                }
+                file.Decls = keptDecls
+                if !progress {
+                  break
+                }
+              }
+
+              // Step 5: Fallback inside main() for innermost IfStmt still referencing yq.
+              for _, decl := range file.Decls {
+                fn, ok := decl.(*ast.FuncDecl)
+                if !ok || fn.Recv != nil || fn.Name.Name != "main" || fn.Body == nil {
+                  continue
+                }
+                if !nodeUsesYqOrIdents(fn.Body, yqPkgs, removedIdents) {
+                  continue
+                }
+                ast.Inspect(fn.Body, func(n ast.Node) bool {
+                  ifStmt, ok := n.(*ast.IfStmt)
+                  if !ok || !nodeUsesYqOrIdents(ifStmt.Body, yqPkgs, removedIdents) {
+                    return true
+                  }
+                  hasNestedYqIf := false
+                  for _, st := range ifStmt.Body.List {
+                    ast.Inspect(st, func(inner ast.Node) bool {
+                      if innerIf, ok := inner.(*ast.IfStmt); ok && nodeUsesYqOrIdents(innerIf.Body, yqPkgs, removedIdents) {
+                        hasNestedYqIf = true
+                        return false
+                      }
+                      return true
+                    })
+                  }
+                  if !hasNestedYqIf {
+                    ifStmt.Body.List = []ast.Stmt{buildPanicStmt(stubMsg)}
+                    return false
+                  }
+                  return true
+                })
+              }
+
+              removeImportsByPred(file, func(_ *ast.ImportSpec, impPath string) bool {
+                return isYqImport(impPath)
+              })
+
+              usedAfter := collectUsedPkgIdents(file)
+              removeImportsByPred(file, func(is *ast.ImportSpec, _ string) bool {
+                name, ok := importLocalName(is)
+                return ok && usedBefore[name] && !usedAfter[name]
+              })
+
+              if nodeUsesYqOrIdents(file, yqPkgs, nil) {
+                return fmt.Errorf("residual yq reference remained in %s after pruning", path)
+              }
+
+              prunedCount++
+              fmt.Printf("Pruned yq subcommand references in %s\n", path)
+              return writeFormattedAST(path, src, fset, file)
+            })
+            if err != nil {
+              return err
+            }
+            if prunedCount == 0 {
+              fmt.Println("WARN: no files importing github.com/metacubex/yq were found")
+            }
+            return nil
           }
 
           func removeProtocolFiles(dir string, optional bool) error {
@@ -808,6 +1111,10 @@ jobs:
               fmt.Fprintf(os.Stderr, "ERROR pruneGeneratorDir: %v\n", err)
               os.Exit(1)
             }
+            if err := pruneYqFiles("."); err != nil {
+              fmt.Fprintf(os.Stderr, "ERROR pruneYqFiles: %v\n", err)
+              os.Exit(1)
+            }
           }
           EOF
 
@@ -857,7 +1164,7 @@ jobs:
           echo "=== 2. Hard Dependency Gate (Fail-Fast) ==="
           DEPS=$(go list -deps -tags no_easytier .)
 
-          BANNED_RE='jls-quic-go|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|enfein/mieru|metacubex/ssh|easytier/easytier|metacubex/wazero|metacubex/gopacket|mihomo/transport/naive|mihomo/listener/naive|mihomo/transport/ssr|mihomo/transport/snell|mihomo/listener/snell|mihomo/transport/sudoku|mihomo/listener/sudoku|mihomo/transport/trusttunnel|mihomo/listener/trusttunnel|mihomo/transport/anytls|mihomo/listener/anytls'
+          BANNED_RE='jls-quic-go|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|enfein/mieru|metacubex/ssh|easytier/easytier|metacubex/wazero|metacubex/gopacket|metacubex/yq|mihomo/transport/naive|mihomo/listener/naive|mihomo/transport/ssr|mihomo/transport/snell|mihomo/listener/snell|mihomo/transport/sudoku|mihomo/listener/sudoku|mihomo/transport/trusttunnel|mihomo/listener/trusttunnel|mihomo/transport/anytls|mihomo/listener/anytls'
           LEAKED=$(printf '%s\n' "$DEPS" | grep -E "$BANNED_RE" || true)
           if [ -n "$LEAKED" ]; then
             echo "FATAL: banned dependencies leaked into build graph:"
@@ -870,10 +1177,10 @@ jobs:
                 }' || true
             exit 1
           fi
-          echo "依赖核验通过：无禁用重型/裁剪依赖残留。"
+          echo "依赖核验通过：无禁用重型/裁剪依赖及 yq 残留。"
 
-          echo "=== 2b. v1.19.36 Diagnostics (Informational) ==="
-          printf '%s\n' "$DEPS" | grep -Ei 'yq|naive|cronet|sudoku|trusttunnel|anytls' || echo "(none matched)"
+          echo "=== 2b. v1.19.36 Transitive Diagnostics (Informational) ==="
+          printf '%s\n' "$DEPS" | grep -Ei 'yq|envsubst|fatih/color|elliotchance/orderedmap|naive|sudoku|trusttunnel|anytls' || echo "(none matched)"
 
           echo "=== 3. Compile Static Binary ==="
           OUT_DIR=$(mktemp -d)
