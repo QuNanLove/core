@@ -1,9 +1,5 @@
 name: Compile, Compress and Push Meta Core
 
-env:
-  MIHOMO_VERSION: v1.19.35
-  UPX_VERSION: 5.3.1
-
 on:
   workflow_dispatch:
 
@@ -11,59 +7,68 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-mihomo-${{ github.ref }}
+  group: build-meta-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  MIHOMO_VERSION: v1.19.36
+  UPX_VERSION: 5.3.1
+  GOTOOLCHAIN: local
 
 jobs:
   build:
-    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}${{ matrix.goarm && format('v{0}', matrix.goarm) || '' }}${{ matrix.gomips && format('-{0}', matrix.gomips) || '' }}
     if: github.ref_type == 'branch'
     runs-on: ubuntu-26.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - goos: linux
             goarch: amd64
+            goarm: ""
+            gomips: ""
+            artifact: clash-linux-amd64.tar.gz
           - goos: linux
             goarch: arm64
+            goarm: ""
+            gomips: ""
+            artifact: clash-linux-arm64.tar.gz
           - goos: linux
             goarch: arm
-            goarm: 7
+            goarm: "7"
+            gomips: ""
+            artifact: clash-linux-armv7.tar.gz
           - goos: linux
             goarch: mipsle
+            goarm: ""
             gomips: softfloat
+            artifact: clash-linux-mipsle-softfloat.tar.gz
 
     steps:
-      - name: Checkout Source Code
-        uses: actions/checkout@v7
+      - name: Checkout Mihomo Source (${{ env.MIHOMO_VERSION }})
+        uses: actions/checkout@v4
         with:
           repository: MetaCubeX/mihomo
-          ref: refs/tags/${{ env.MIHOMO_VERSION }}
+          ref: ${{ env.MIHOMO_VERSION }}
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Setup Go
-        uses: actions/setup-go@v7
+      - name: Setup Go 1.22 (Locked)
+        uses: actions/setup-go@v5
         with:
           go-version: '1.22'
-          check-latest: true
-          cache: false
+          cache: true
+          cache-dependency-path: go.sum
 
-      - name: Prune Tier-1 & Hysteria v1 Protocols (Go AST)
+      - name: Prune Tier-1, Tier-2, Hysteria v1 & Naive Protocols (Go AST)
+        shell: bash
         run: |
           set -euo pipefail
-          TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "${TMP_DIR}"' EXIT
+          PRUNE_DIR=$(mktemp -d)
+          trap 'rm -rf "$PRUNE_DIR"' EXIT
 
-          cat <<'EOF' > "${TMP_DIR}/go.mod"
-          module pruner
-
-          go 1.22
-          EOF
-
-          cat <<'EOF' > "${TMP_DIR}/prune.go"
+          cat << 'EOF' > "$PRUNE_DIR/prune.go"
           package main
 
           import (
@@ -76,14 +81,16 @@ jobs:
           	"io/fs"
           	"os"
           	"path/filepath"
-          	"regexp"
           	"sort"
           	"strconv"
           	"strings"
           )
 
-          // 第一梯队 + Hysteria v1（精确匹配 "hysteria"，不误伤 "hysteria2"）
-          var targets = map[string]bool{
+          // Core pruning targets (emit WARN if missing in adapter/parser.go).
+          // Retained protocols: vless, vmess, hysteria2, ss, trojan, tuic, http, socks5,
+          // direct, reject, dns, compatible, pass.
+          var coreTargets = map[string]bool{
+          	// Tier-1 heavy / VPN protocols
           	"shadowquic": true,
           	"zerotier":   true,
           	"wireguard":  true,
@@ -91,12 +98,30 @@ jobs:
           	"mieru":      true,
           	"ssh":        true,
           	"openvpn":    true,
-          	"hysteria":   true,
+          	// Legacy Hysteria v1 (hysteria2 stays intact)
+          	"hysteria": true,
+          	// Tier-2 niche protocols + v1.19.36 Naive
+          	"naive":       true,
+          	"ssr":         true,
+          	"snell":       true,
+          	"sudoku":      true,
+          	"trusttunnel": true,
+          	"anytls":      true,
           }
 
-          // 注意：
-          // 1. 切勿加入 "/listener/hysteria" 或 "/transport/hysteria" 裸子串，以免误杀 hysteria2；
-          // 2. jls-tls 按策略主动保留，不再放入此列表。
+          // Optional alias targets (pruned if present; no WARN if absent).
+          var aliasTargets = map[string]bool{
+          	"tsudoku":      true,
+          	"shadowsocksr": true,
+          }
+
+          // Extra file stems where filename differs from parser type string.
+          // Strictly shadowsocksr (NEVER shadowsocks) to keep ss intact.
+          var extraTargetFileStems = map[string]bool{
+          	"shadowsocksr": true,
+          }
+
+          // Banned import path segments (matched strictly on path boundaries).
           var bannedImportSubstrs = []string{
           	"/listener/shadowquic",
           	"/listener/zerotier",
@@ -105,6 +130,14 @@ jobs:
           	"/listener/mieru",
           	"/listener/ssh",
           	"/listener/openvpn",
+          	"/listener/hysteria",
+          	"/listener/naive",
+          	"/listener/ssr",
+          	"/listener/shadowsocksr",
+          	"/listener/snell",
+          	"/listener/sudoku",
+          	"/listener/trusttunnel",
+          	"/listener/anytls",
           	"/transport/shadowquic",
           	"/transport/zerotier",
           	"/transport/wireguard",
@@ -112,204 +145,27 @@ jobs:
           	"/transport/mieru",
           	"/transport/ssh",
           	"/transport/openvpn",
-          	"github.com/metacubex/jls-quic-go",
-          	"github.com/metacubex/zerotier-go",
-          	"github.com/metacubex/wireguard-go",
-          	"github.com/metacubex/amneziawg-go",
-          	"github.com/metacubex/sing-wireguard",
-          	"github.com/metacubex/connect-ip-go",
-          	"github.com/enfein/mieru",
-          	"github.com/metacubex/ssh",
-          	"github.com/metacubex/gopacket",
+          	"/transport/hysteria",
+          	"/transport/naive",
+          	"/transport/ssr",
+          	"/transport/shadowsocksr",
+          	"/transport/snell",
+          	"/transport/sudoku",
+          	"/transport/trusttunnel",
+          	"/transport/anytls",
           }
 
-          var (
-          	majorVerRe = regexp.MustCompile(`^v\d+$`)
-          	dotVerRe   = regexp.MustCompile(`\.v\d+$`)
-          )
-
-          const rejectBodySrc = `package p
-          func _() {
-          	rejectOption := &outbound.RejectOption{BasicOption: basicOption}
-          	if name, _ := mapping["name"].(string); name != "" {
-          		_ = decoder.Decode(map[string]any{"name": name}, rejectOption)
-          	} else {
-          		_ = decoder.Decode(map[string]any{"name": "PRUNED"}, rejectOption)
-          	}
-          	proxy = outbound.NewRejectWithOption(*rejectOption)
-          }
-          `
-
-          func parseRejectBody(fset *token.FileSet) ([]ast.Stmt, error) {
-          	f, err := parser.ParseFile(fset, "reject_stub.go", rejectBodySrc, 0)
-          	if err != nil {
-          		return nil, err
-          	}
-          	fn := f.Decls[0].(*ast.FuncDecl)
-          	return fn.Body.List, nil
+          func isTarget(name string) bool {
+          	return coreTargets[name] || aliasTargets[name]
           }
 
           func isBannedImport(impPath string) bool {
           	for _, sub := range bannedImportSubstrs {
-          		if strings.Contains(impPath, sub) {
+          		if strings.HasSuffix(impPath, sub) || strings.Contains(impPath, sub+"/") {
           			return true
           		}
           	}
           	return false
-          }
-
-          func derivePkgName(impPath string) string {
-          	parts := strings.Split(impPath, "/")
-          	last := parts[len(parts)-1]
-          	if majorVerRe.MatchString(last) && len(parts) >= 2 {
-          		last = parts[len(parts)-2]
-          	}
-          	return dotVerRe.ReplaceAllString(last, "")
-          }
-
-          func pruneUnusedImports(file *ast.File) {
-          	used := make(map[string]bool)
-          	for _, decl := range file.Decls {
-          		if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.IMPORT {
-          			continue
-          		}
-          		ast.Inspect(decl, func(n ast.Node) bool {
-          			if sel, ok := n.(*ast.SelectorExpr); ok {
-          				if id, ok := sel.X.(*ast.Ident); ok {
-          					used[id.Name] = true
-          				}
-          			}
-          			return true
-          		})
-          	}
-
-          	keptDecls := make([]ast.Decl, 0, len(file.Decls))
-          	for _, decl := range file.Decls {
-          		gd, ok := decl.(*ast.GenDecl)
-          		if !ok || gd.Tok != token.IMPORT {
-          			keptDecls = append(keptDecls, decl)
-          			continue
-          		}
-          		keptSpecs := make([]ast.Spec, 0, len(gd.Specs))
-          		for _, spec := range gd.Specs {
-          			is := spec.(*ast.ImportSpec)
-          			impPath, _ := strconv.Unquote(is.Path.Value)
-          			if isBannedImport(impPath) {
-          				continue
-          			}
-          			if is.Name != nil {
-          				if is.Name.Name == "_" || is.Name.Name == "." || used[is.Name.Name] {
-          					keptSpecs = append(keptSpecs, spec)
-          				}
-          				continue
-          			}
-          			pkgName := derivePkgName(impPath)
-          			if strings.Contains(pkgName, "-") || used[pkgName] {
-          				keptSpecs = append(keptSpecs, spec)
-          			}
-          		}
-          		if len(keptSpecs) > 0 {
-          			gd.Specs = keptSpecs
-          			keptDecls = append(keptDecls, gd)
-          		}
-          	}
-          	file.Decls = keptDecls
-          }
-
-          func rewriteSwitchFile(path, mode string) ([]string, error) {
-          	fset := token.NewFileSet()
-          	file, err := parser.ParseFile(fset, path, nil, 0)
-          	if err != nil {
-          		return nil, err
-          	}
-
-          	var matched []string
-          	var parseErr error
-
-          	ast.Inspect(file, func(n ast.Node) bool {
-          		if parseErr != nil {
-          			return false
-          		}
-          		sw, ok := n.(*ast.SwitchStmt)
-          		if !ok || sw.Body == nil {
-          			return true
-          		}
-
-          		newList := make([]ast.Stmt, 0, len(sw.Body.List))
-          		for _, stmt := range sw.Body.List {
-          			cc, ok := stmt.(*ast.CaseClause)
-          			if !ok || len(cc.List) == 0 {
-          				newList = append(newList, stmt)
-          				continue
-          			}
-
-          			var keepExprs []ast.Expr
-          			var hitExprs []ast.Expr
-          			for _, expr := range cc.List {
-          				if bl, ok := expr.(*ast.BasicLit); ok && bl.Kind == token.STRING {
-          					if val, err := strconv.Unquote(bl.Value); err == nil && targets[strings.ToLower(val)] {
-          						hitExprs = append(hitExprs, expr)
-          						matched = append(matched, strings.ToLower(val))
-          						continue
-          					}
-          				}
-          				keepExprs = append(keepExprs, expr)
-          			}
-
-          			if len(hitExprs) == 0 {
-          				newList = append(newList, cc)
-          				continue
-          			}
-
-          			if len(keepExprs) > 0 {
-          				cc.List = keepExprs
-          				newList = append(newList, cc)
-          				if mode == "reject" {
-          					body, err := parseRejectBody(fset)
-          					if err != nil {
-          						parseErr = err
-          						return false
-          					}
-          					newList = append(newList, &ast.CaseClause{
-          						List: hitExprs,
-          						Body: body,
-          					})
-          				}
-          			} else if mode == "reject" {
-          				body, err := parseRejectBody(fset)
-          				if err != nil {
-          					parseErr = err
-          					return false
-          				}
-          				cc.Body = body
-          				newList = append(newList, cc)
-          			}
-          		}
-          		sw.Body.List = newList
-          		return true
-          	})
-
-          	if parseErr != nil {
-          		return nil, parseErr
-          	}
-          	if len(matched) == 0 {
-          		return nil, nil
-          	}
-
-          	pruneUnusedImports(file)
-
-          	var buf bytes.Buffer
-          	if err := format.Node(&buf, fset, file); err != nil {
-          		return nil, err
-          	}
-          	formatted, err := format.Source(buf.Bytes())
-          	if err != nil {
-          		return nil, err
-          	}
-          	if err := os.WriteFile(path, formatted, 0o644); err != nil {
-          		return nil, err
-          	}
-          	return matched, nil
           }
 
           func matchesTargetFile(filename string) bool {
@@ -317,10 +173,20 @@ jobs:
           		return false
           	}
           	stem := strings.TrimSuffix(strings.ToLower(filename), ".go")
-          	if targets[stem] {
+          	if isTarget(stem) || extraTargetFileStems[stem] {
           		return true
           	}
-          	for t := range targets {
+          	for t := range coreTargets {
+          		if strings.HasPrefix(stem, t+"_") {
+          			return true
+          		}
+          	}
+          	for t := range aliasTargets {
+          		if strings.HasPrefix(stem, t+"_") {
+          			return true
+          		}
+          	}
+          	for t := range extraTargetFileStems {
           		if strings.HasPrefix(stem, t+"_") {
           			return true
           		}
@@ -328,221 +194,537 @@ jobs:
           	return false
           }
 
-          func uniqueSorted(items []string) []string {
-          	seen := make(map[string]bool, len(items))
-          	out := make([]string, 0, len(items))
-          	for _, item := range items {
-          		if !seen[item] {
-          			seen[item] = true
-          			out = append(out, item)
+          func hasGoEmbed(src []byte) bool {
+          	for _, line := range strings.Split(string(src), "\n") {
+          		if strings.HasPrefix(strings.TrimSpace(line), "//go:embed") {
+          			return true
           		}
           	}
-          	sort.Strings(out)
-          	return out
+          	return false
           }
 
-          func main() {
-          	if len(os.Args) != 2 {
-          		fmt.Fprintln(os.Stderr, "usage: prune <repo-dir>")
-          		os.Exit(1)
-          	}
-          	repoDir := os.Args[1]
-
-          	// 1. 重写 adapter/parser.go：将已裁剪出站协议重定向至原生命名 Reject
-          	parserPath := filepath.Join(repoDir, "adapter", "parser.go")
-          	outbounds, err := rewriteSwitchFile(parserPath, "reject")
-          	if err != nil {
-          		fmt.Fprintf(os.Stderr, "rewrite %s failed: %v\n", parserPath, err)
-          		os.Exit(1)
-          	}
-          	outbounds = uniqueSorted(outbounds)
-          	if len(outbounds) == 0 {
-          		fmt.Fprintln(os.Stderr, "ERROR: adapter/parser.go 未匹配到任何目标协议分支")
-          		os.Exit(1)
-          	}
-          	fmt.Println("已重定向出站协议:", outbounds)
-
-          	// 打印未在 parser.go 中命中的目标，便于后续小版本跟进时核查是否更名或已移除
-          	matchedSet := make(map[string]bool, len(outbounds))
-          	for _, name := range outbounds {
-          		matchedSet[name] = true
-          	}
-          	var unmatched []string
-          	for t := range targets {
-          		if !matchedSet[t] {
-          			unmatched = append(unmatched, t)
+          func extractBuildHeaders(src []byte) string {
+          	var headers []string
+          	for _, line := range strings.Split(string(src), "\n") {
+          		trimmed := strings.TrimSpace(line)
+          		if strings.HasPrefix(trimmed, "package ") {
+          			break
+          		}
+          		if strings.HasPrefix(trimmed, "//go:build ") || strings.HasPrefix(trimmed, "// +build ") {
+          			headers = append(headers, line)
           		}
           	}
-          	if len(unmatched) > 0 {
-          		sort.Strings(unmatched)
-          		fmt.Println("WARN: 以下目标未在 adapter/parser.go 中匹配到分支:", unmatched)
+          	if len(headers) == 0 {
+          		return ""
+          	}
+          	return strings.Join(headers, "\n") + "\n\n"
+          }
+
+          func writeFormattedAST(path string, src []byte, fset *token.FileSet, file *ast.File) error {
+          	if hasGoEmbed(src) {
+          		return fmt.Errorf("refusing to rewrite file containing //go:embed: %s", path)
+          	}
+          	var buf bytes.Buffer
+          	if err := format.Node(&buf, fset, file); err != nil {
+          		return fmt.Errorf("format %s: %w", path, err)
+          	}
+          	out := append([]byte(extractBuildHeaders(src)), buf.Bytes()...)
+          	return os.WriteFile(path, out, 0o644)
+          }
+
+          func removeBannedImports(file *ast.File) bool {
+          	changed := false
+          	var newDecls []ast.Decl
+          	for _, decl := range file.Decls {
+          		gd, ok := decl.(*ast.GenDecl)
+          		if !ok || gd.Tok != token.IMPORT {
+          			newDecls = append(newDecls, decl)
+          			continue
+          		}
+          		var keptSpecs []ast.Spec
+          		for _, spec := range gd.Specs {
+          			is, ok := spec.(*ast.ImportSpec)
+          			if !ok {
+          				keptSpecs = append(keptSpecs, spec)
+          				continue
+          			}
+          			impPath, err := strconv.Unquote(is.Path.Value)
+          			if err == nil && isBannedImport(impPath) {
+          				changed = true
+          				continue
+          			}
+          			keptSpecs = append(keptSpecs, spec)
+          		}
+          		if len(keptSpecs) > 0 {
+          			gd.Specs = keptSpecs
+          			newDecls = append(newDecls, gd)
+          		}
+          	}
+          	file.Decls = newDecls
+          	return changed
+          }
+
+          func decodeNameStmt(val ast.Expr) ast.Stmt {
+          	return &ast.AssignStmt{
+          		Lhs: []ast.Expr{ast.NewIdent("_")},
+          		Tok: token.ASSIGN,
+          		Rhs: []ast.Expr{
+          			&ast.CallExpr{
+          				Fun: &ast.SelectorExpr{
+          					X:   ast.NewIdent("decoder"),
+          					Sel: ast.NewIdent("Decode"),
+          				},
+          				Args: []ast.Expr{
+          					&ast.CompositeLit{
+          						Type: &ast.MapType{
+          							Key:   ast.NewIdent("string"),
+          							Value: ast.NewIdent("any"),
+          						},
+          						Elts: []ast.Expr{
+          							&ast.KeyValueExpr{
+          								Key:   &ast.BasicLit{Kind: token.STRING, Value: `"name"`},
+          								Value: val,
+          							},
+          						},
+          					},
+          					ast.NewIdent("rejectOption"),
+          				},
+          			},
+          		},
+          	}
+          }
+
+          // Pure token.NoPos AST nodes for graceful Reject fallback:
+          //   rejectOption := &outbound.RejectOption{BasicOption: basicOption}
+          //   if name, _ := mapping["name"].(string); name != "" {
+          //       _ = decoder.Decode(map[string]any{"name": name}, rejectOption)
+          //   } else {
+          //       _ = decoder.Decode(map[string]any{"name": "PRUNED"}, rejectOption)
+          //   }
+          //   proxy = outbound.NewRejectWithOption(*rejectOption)
+          func buildRejectBody() []ast.Stmt {
+          	return []ast.Stmt{
+          		&ast.AssignStmt{
+          			Lhs: []ast.Expr{ast.NewIdent("rejectOption")},
+          			Tok: token.DEFINE,
+          			Rhs: []ast.Expr{
+          				&ast.UnaryExpr{
+          					Op: token.AND,
+          					X: &ast.CompositeLit{
+          						Type: &ast.SelectorExpr{
+          							X:   ast.NewIdent("outbound"),
+          							Sel: ast.NewIdent("RejectOption"),
+          						},
+          						Elts: []ast.Expr{
+          							&ast.KeyValueExpr{
+          								Key:   ast.NewIdent("BasicOption"),
+          								Value: ast.NewIdent("basicOption"),
+          							},
+          						},
+          					},
+          				},
+          			},
+          		},
+          		&ast.IfStmt{
+          			Init: &ast.AssignStmt{
+          				Lhs: []ast.Expr{ast.NewIdent("name"), ast.NewIdent("_")},
+          				Tok: token.DEFINE,
+          				Rhs: []ast.Expr{
+          					&ast.TypeAssertExpr{
+          						X: &ast.IndexExpr{
+          							X:     ast.NewIdent("mapping"),
+          							Index: &ast.BasicLit{Kind: token.STRING, Value: `"name"`},
+          						},
+          						Type: ast.NewIdent("string"),
+          					},
+          				},
+          			},
+          			Cond: &ast.BinaryExpr{
+          				X:  ast.NewIdent("name"),
+          				Op: token.NEQ,
+          				Y:  &ast.BasicLit{Kind: token.STRING, Value: `""`},
+          			},
+          			Body: &ast.BlockStmt{
+          				List: []ast.Stmt{decodeNameStmt(ast.NewIdent("name"))},
+          			},
+          			Else: &ast.BlockStmt{
+          				List: []ast.Stmt{decodeNameStmt(&ast.BasicLit{Kind: token.STRING, Value: `"PRUNED"`})},
+          			},
+          		},
+          		&ast.AssignStmt{
+          			Lhs: []ast.Expr{ast.NewIdent("proxy")},
+          			Tok: token.ASSIGN,
+          			Rhs: []ast.Expr{
+          				&ast.CallExpr{
+          					Fun: &ast.SelectorExpr{
+          						X:   ast.NewIdent("outbound"),
+          						Sel: ast.NewIdent("NewRejectWithOption"),
+          					},
+          					Args: []ast.Expr{
+          						&ast.StarExpr{X: ast.NewIdent("rejectOption")},
+          					},
+          				},
+          			},
+          		},
+          	}
+          }
+
+          func caseEndsWithFallthrough(cc *ast.CaseClause) bool {
+          	if len(cc.Body) == 0 {
+          		return false
+          	}
+          	br, ok := cc.Body[len(cc.Body)-1].(*ast.BranchStmt)
+          	return ok && br.Tok == token.FALLTHROUGH
+          }
+
+          func pruneAdapterParser(path string) error {
+          	src, err := os.ReadFile(path)
+          	if err != nil {
+          		return err
+          	}
+          	fset := token.NewFileSet()
+          	file, err := parser.ParseFile(fset, path, src, 0)
+          	if err != nil {
+          		return err
           	}
 
-          	// 2. 清理 listener/ 下对应的入站解析分支
-          	var inboundLogs []string
-          	listenerRoot := filepath.Join(repoDir, "listener")
-          	err = filepath.WalkDir(listenerRoot, func(path string, d fs.DirEntry, walkErr error) error {
+          	hits := map[string]bool{}
+          	changed := false
+
+          	ast.Inspect(file, func(n ast.Node) bool {
+          		sw, ok := n.(*ast.SwitchStmt)
+          		if !ok || sw.Body == nil {
+          			return true
+          		}
+          		var newList []ast.Stmt
+          		for _, stmt := range sw.Body.List {
+          			cc, ok := stmt.(*ast.CaseClause)
+          			if !ok || len(cc.List) == 0 {
+          				newList = append(newList, stmt)
+          				continue
+          			}
+          			var keptExprs, prunedExprs []ast.Expr
+          			for _, expr := range cc.List {
+          				bl, ok := expr.(*ast.BasicLit)
+          				if ok && bl.Kind == token.STRING {
+          					if val, err := strconv.Unquote(bl.Value); err == nil && isTarget(val) {
+          						prunedExprs = append(prunedExprs, expr)
+          						hits[val] = true
+          						continue
+          					}
+          				}
+          				keptExprs = append(keptExprs, expr)
+          			}
+          			if len(prunedExprs) == 0 {
+          				newList = append(newList, cc)
+          				continue
+          			}
+          			changed = true
+          			if len(keptExprs) == 0 {
+          				cc.Body = buildRejectBody()
+          				newList = append(newList, cc)
+          			} else {
+          				cc.List = keptExprs
+          				newList = append(newList, cc)
+          				newList = append(newList, &ast.CaseClause{
+          					List: prunedExprs,
+          					Body: buildRejectBody(),
+          				})
+          			}
+          		}
+          		sw.Body.List = newList
+          		return true
+          	})
+
+          	if removeBannedImports(file) {
+          		changed = true
+          	}
+
+          	var hitList, missedList []string
+          	for t := range hits {
+          		hitList = append(hitList, t)
+          	}
+          	for t := range coreTargets {
+          		if !hits[t] {
+          			missedList = append(missedList, t)
+          		}
+          	}
+          	sort.Strings(hitList)
+          	sort.Strings(missedList)
+          	fmt.Printf("adapter/parser.go redirected to Reject (%d): %s\n", len(hitList), strings.Join(hitList, ", "))
+          	if len(missedList) > 0 {
+          		fmt.Printf("WARN: core targets not matched in adapter/parser.go: %s\n", strings.Join(missedList, ", "))
+          	}
+          	if !changed {
+          		return fmt.Errorf("no targets redirected in %s", path)
+          	}
+          	return writeFormattedAST(path, src, fset, file)
+          }
+
+          func pruneListenerDir(root string) error {
+          	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+          		if err != nil {
+          			return err
+          		}
+          		if d.IsDir() {
+          			base := strings.ToLower(d.Name())
+          			if path != root && (isTarget(base) || extraTargetFileStems[base]) {
+          				return filepath.SkipDir
+          			}
+          			return nil
+          		}
+          		if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+          			return nil
+          		}
+
+          		src, err := os.ReadFile(path)
+          		if err != nil {
+          			return err
+          		}
+          		fset := token.NewFileSet()
+          		file, err := parser.ParseFile(fset, path, src, 0)
+          		if err != nil {
+          			return err
+          		}
+
+          		changed := false
+          		var walkErr error
+          		var removedCases []string
+
+          		ast.Inspect(file, func(n ast.Node) bool {
+          			if walkErr != nil {
+          				return false
+          			}
+          			sw, ok := n.(*ast.SwitchStmt)
+          			if !ok || sw.Body == nil {
+          				return true
+          			}
+          			var newList []ast.Stmt
+          			for _, stmt := range sw.Body.List {
+          				cc, ok := stmt.(*ast.CaseClause)
+          				if !ok || len(cc.List) == 0 {
+          					newList = append(newList, stmt)
+          					continue
+          				}
+          				var keptExprs []ast.Expr
+          				var matched []string
+          				for _, expr := range cc.List {
+          					bl, ok := expr.(*ast.BasicLit)
+          					if ok && bl.Kind == token.STRING {
+          						if val, err := strconv.Unquote(bl.Value); err == nil && isTarget(val) {
+          							matched = append(matched, val)
+          							continue
+          						}
+          					}
+          					keptExprs = append(keptExprs, expr)
+          				}
+          				if len(matched) == 0 {
+          					newList = append(newList, cc)
+          					continue
+          				}
+          				changed = true
+          				removedCases = append(removedCases, matched...)
+          				if len(keptExprs) == 0 {
+          					if len(newList) > 0 {
+          						if prev, ok := newList[len(newList)-1].(*ast.CaseClause); ok && caseEndsWithFallthrough(prev) {
+          							walkErr = fmt.Errorf("unsafe fallthrough before removed case %v in %s", matched, path)
+          							return false
+          						}
+          					}
+          					continue
+          				}
+          				cc.List = keptExprs
+          				newList = append(newList, cc)
+          			}
+          			sw.Body.List = newList
+          			return true
+          		})
+
           		if walkErr != nil {
           			return walkErr
           		}
-          		if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
-          			return nil
+          		if removeBannedImports(file) {
+          			changed = true
           		}
-          		hits, err := rewriteSwitchFile(path, "delete")
-          		if err != nil {
-          			return fmt.Errorf("rewrite %s: %w", path, err)
-          		}
-          		if len(hits) > 0 {
-          			rel, _ := filepath.Rel(repoDir, path)
-          			inboundLogs = append(inboundLogs, fmt.Sprintf("%s:%v", rel, uniqueSorted(hits)))
+          		if changed {
+          			sort.Strings(removedCases)
+          			fmt.Printf("Pruned listener cases in %s: %s\n", path, strings.Join(removedCases, ", "))
+          			return writeFormattedAST(path, src, fset, file)
           		}
           		return nil
           	})
-          	if err != nil {
-          		fmt.Fprintf(os.Stderr, "prune listener failed: %v\n", err)
-          		os.Exit(1)
-          	}
-          	fmt.Println("已清理入站分支:", inboundLogs)
+          }
 
-          	// 3. 严格按目标协议文件名移除 adapter/outbound 与 listener/inbound 下的实现文件
-          	var removedFiles []string
-          	for _, sub := range []string{"adapter/outbound", "listener/inbound"} {
-          		dir := filepath.Join(repoDir, sub)
-          		entries, err := os.ReadDir(dir)
-          		if err != nil {
+          func removeProtocolFiles(dir string) error {
+          	entries, err := os.ReadDir(dir)
+          	if err != nil {
+          		return err
+          	}
+          	var removed []string
+          	for _, e := range entries {
+          		if e.IsDir() {
           			continue
           		}
-          		for _, entry := range entries {
-          			if entry.IsDir() || !matchesTargetFile(entry.Name()) {
-          				continue
-          			}
-          			full := filepath.Join(dir, entry.Name())
+          		if matchesTargetFile(e.Name()) {
+          			full := filepath.Join(dir, e.Name())
           			if err := os.Remove(full); err != nil {
-          				fmt.Fprintf(os.Stderr, "remove %s failed: %v\n", full, err)
-          				os.Exit(1)
+          				return err
           			}
-          			removedFiles = append(removedFiles, filepath.Join(sub, entry.Name()))
+          			removed = append(removed, full)
           		}
           	}
-          	sort.Strings(removedFiles)
-          	if len(removedFiles) == 0 {
-          		fmt.Fprintln(os.Stderr, "ERROR: 未移除任何协议实现文件")
+          	sort.Strings(removed)
+          	fmt.Printf("Removed files in %s (%d): %s\n", dir, len(removed), strings.Join(removed, ", "))
+          	return nil
+          }
+
+          func main() {
+          	if err := pruneAdapterParser("adapter/parser.go"); err != nil {
+          		fmt.Fprintf(os.Stderr, "ERROR pruneAdapterParser: %v\n", err)
           		os.Exit(1)
           	}
-          	fmt.Println("已移除实现文件:", removedFiles)
+          	if err := removeProtocolFiles("adapter/outbound"); err != nil {
+          		fmt.Fprintf(os.Stderr, "ERROR removeProtocolFiles(adapter/outbound): %v\n", err)
+          		os.Exit(1)
+          	}
+          	if err := removeProtocolFiles("listener/inbound"); err != nil {
+          		fmt.Fprintf(os.Stderr, "ERROR removeProtocolFiles(listener/inbound): %v\n", err)
+          		os.Exit(1)
+          	}
+          	if err := pruneListenerDir("listener"); err != nil {
+          		fmt.Fprintf(os.Stderr, "ERROR pruneListenerDir: %v\n", err)
+          		os.Exit(1)
+          	}
           }
           EOF
 
-          (cd "${TMP_DIR}" && go run prune.go "${GITHUB_WORKSPACE}")
+          go run "$PRUNE_DIR/prune.go"
 
-      - name: Install UPX
-        env:
-          UPX_SHA256: a559745c9de96101f77cab4a71c396556181b748fcade73e51cc5a6268dcecad
+      - name: Install UPX ${{ env.UPX_VERSION }} (SHA-256 Verified)
+        shell: bash
         run: |
           set -euo pipefail
-          TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "${TMP_DIR}"' EXIT
-          ARCHIVE="${TMP_DIR}/upx-${UPX_VERSION}-amd64_linux.tar.xz"
+          UPX_SHA256="a559745c9de96101f77cab4a71c396556181b748fcade73e51cc5a6268dcecad"
+          UPX_TAR="upx-${UPX_VERSION}-amd64_linux.tar.xz"
+          UPX_DIR=$(mktemp -d)
+          trap 'rm -rf "$UPX_DIR"' EXIT
 
-          curl -fsSL --retry 3 --retry-all-errors \
-            "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/upx-${UPX_VERSION}-amd64_linux.tar.xz" \
-            -o "${ARCHIVE}"
-          echo "${UPX_SHA256}  ${ARCHIVE}" | sha256sum -c -
+          curl -fSL --connect-timeout 15 --max-time 120 --retry 3 --retry-connrefused \
+            "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/${UPX_TAR}" \
+            -o "$UPX_DIR/$UPX_TAR"
 
-          tar -xJ -C "${TMP_DIR}" -f "${ARCHIVE}" "upx-${UPX_VERSION}-amd64_linux/upx"
-          mkdir -p "${HOME}/.local/bin"
-          install -m 0755 "${TMP_DIR}/upx-${UPX_VERSION}-amd64_linux/upx" "${HOME}/.local/bin/upx"
-          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
-          "${HOME}/.local/bin/upx" --version
+          echo "${UPX_SHA256}  $UPX_DIR/$UPX_TAR" | sha256sum -c -
+          tar -xJf "$UPX_DIR/$UPX_TAR" -C "$UPX_DIR"
+          sudo install -m 0755 "$UPX_DIR/upx-${UPX_VERSION}-amd64_linux/upx" /usr/local/bin/upx
+          upx --version | head -n 1
 
-      - name: Build, UPX and Package
+      - name: Build, UPX and Package (${{ matrix.artifact }})
+        shell: bash
         env:
-          CGO_ENABLED: 0
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           GOARM: ${{ matrix.goarm }}
           GOMIPS: ${{ matrix.gomips }}
+          CGO_ENABLED: "0"
         run: |
           set -euo pipefail
 
-          # 1. 确定架构后缀名称
-          ARCH_SUFFIX="${GOOS}-${GOARCH}"
-          if [ -n "${GOARM:-}" ]; then
-            ARCH_SUFFIX="${ARCH_SUFFIX}v${GOARM}"
-          elif [ -n "${GOMIPS:-}" ]; then
-            ARCH_SUFFIX="${ARCH_SUFFIX}-${GOMIPS}"
+          echo "=== 1. Assert Core Kept Protocols ==="
+          for f in vless.go vmess.go hysteria2.go shadowsocks.go trojan.go; do
+            test -f "adapter/outbound/$f" || { echo "FATAL: missing adapter/outbound/$f"; exit 1; }
+          done
+          for p in vless vmess hysteria2 ss trojan; do
+            grep -Eq "case[[:space:]].*\"${p}\"" adapter/parser.go || {
+              echo "FATAL: missing case \"$p\" in adapter/parser.go"
+              exit 1
+            }
+          done
+          echo "Core protocol assertions passed (vless, vmess, hysteria2, ss, trojan)."
+
+          echo "=== 2. Hard Dependency Gate (Fail-Fast) ==="
+          DEPS=$(go list -deps -tags no_easytier .)
+
+          BANNED_RE='jls-quic-go|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|enfein/mieru|metacubex/ssh|easytier/easytier|metacubex/wazero|metacubex/gopacket|mihomo/transport/naive|mihomo/listener/naive|mihomo/transport/ssr|mihomo/transport/snell|mihomo/listener/snell|mihomo/transport/sudoku|mihomo/listener/sudoku|mihomo/transport/trusttunnel|mihomo/listener/trusttunnel|mihomo/transport/anytls|mihomo/listener/anytls'
+          LEAKED=$(printf '%s\n' "$DEPS" | grep -E "$BANNED_RE" || true)
+          if [ -n "$LEAKED" ]; then
+            echo "FATAL: banned dependencies leaked into build graph:"
+            echo "$LEAKED"
+            while IFS= read -r pkg; do
+              [ -z "$pkg" ] && continue
+              echo "--- go mod why $pkg ---"
+              go mod why "$pkg" || true
+            done <<< "$LEAKED"
+            exit 1
           fi
+          echo "依赖核验通过：无禁用重型/裁剪依赖残留。"
 
-          BUILD_TAGS="no_easytier"
-          echo "Go 版本: $(go version)"
-          echo "正在编译架构: ${ARCH_SUFFIX} (tags: ${BUILD_TAGS})"
+          echo "=== 2b. v1.19.36 Diagnostics (Informational) ==="
+          printf '%s\n' "$DEPS" | grep -Ei 'yq|naive|cronet|sudoku|trusttunnel|anytls' || echo "(none matched)"
 
-          # 2. 防误伤断言：确认 Hysteria2 完整保留
-          test -f adapter/outbound/hysteria2.go || { echo "::error::adapter/outbound/hysteria2.go 缺失，已中止"; exit 1; }
-          grep -q '"hysteria2"' adapter/parser.go || { echo "::error::adapter/parser.go 中未检测到 hysteria2 分支，已中止"; exit 1; }
+          echo "=== 3. Compile Static Binary ==="
+          OUT_DIR=$(mktemp -d)
+          DIST_DIR="${RUNNER_TEMP}/dist"
+          mkdir -p "$DIST_DIR"
+          trap 'rm -rf "$OUT_DIR"' EXIT
 
-          # 3. 核验第一梯队、EasyTier/wazero 与 gopacket 是否已彻底脱离依赖图
-          # 先单独执行 go list，避免 || true 吞掉 go list 自身的报错
-          BANNED_RE='jls-quic-go|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|enfein/mieru|metacubex/ssh|easytier/easytier|metacubex/wazero|metacubex/gopacket'
-          DEPS_LIST="$(go list -deps -tags "${BUILD_TAGS}" .)"
-          REMAINING="$(printf '%s\n' "${DEPS_LIST}" | grep -E "${BANNED_RE}" || true)"
-          if [ -n "${REMAINING}" ]; then
-            echo "::warning::仍检测到残留的重型依赖:"
-            echo "${REMAINING}"
-            DEPS_DETAIL="$(go list -deps -tags "${BUILD_TAGS}" -f '{{.ImportPath}} -> {{.Imports}}' .)"
-            printf '%s\n' "${DEPS_DETAIL}" | grep -E "${BANNED_RE}" || true
+          BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          go build \
+            -tags no_easytier \
+            -trimpath \
+            -ldflags="-s -w -buildid= -X 'github.com/metacubex/mihomo/constant.Version=${MIHOMO_VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILD_TIME}'" \
+            -o "$OUT_DIR/clash.raw" \
+            .
+
+          RAW_BYTES=$(stat -c%s "$OUT_DIR/clash.raw")
+
+          echo "=== 4. UPX 3-Tier Compression with Timeout ==="
+          UPX_MODE=""
+          if timeout 480 upx --best --lzma --all-filters -o "$OUT_DIR/clash" "$OUT_DIR/clash.raw"; then
+            UPX_MODE="lzma+all-filters"
+          elif rm -f "$OUT_DIR/clash" && timeout 300 upx --best --lzma -o "$OUT_DIR/clash" "$OUT_DIR/clash.raw"; then
+            UPX_MODE="lzma"
           else
-            echo "依赖核验通过：已彻底剔除第一梯队重型依赖、easytier/wazero 与 gopacket。"
+            rm -f "$OUT_DIR/clash"
+            timeout 180 upx --best -o "$OUT_DIR/clash" "$OUT_DIR/clash.raw"
+            UPX_MODE="nrv-best"
+          fi
+          chmod 0755 "$OUT_DIR/clash"
+          upx -t "$OUT_DIR/clash"
+
+          if [ "${GOARCH}" = "amd64" ]; then
+            "$OUT_DIR/clash" -v
           fi
 
-          # 4. 编译二进制文件（Go 1.22 + 默认内联性能 + no_easytier + 不含 with_gvisor + 第一梯队与 Hysteria v1 已裁剪）
-          go build -trimpath -tags "${BUILD_TAGS}" \
-            -ldflags="-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=${MIHOMO_VERSION}" \
-            -o clash.raw .
+          UPX_BYTES=$(stat -c%s "$OUT_DIR/clash")
 
-          RAW_SIZE=$(du -h clash.raw | cut -f1)
-          echo "编译完成，原始体积: ${RAW_SIZE} ($(stat -c%s clash.raw) bytes)，开始执行 UPX 极限压缩..."
+          echo "=== 5. Deterministic Archive Packaging ==="
+          ARCHIVE_PATH="$DIST_DIR/${{ matrix.artifact }}"
+          tar -C "$OUT_DIR" \
+            --format=ustar \
+            --owner=0 --group=0 --numeric-owner \
+            --mode='0755' --mtime='@0' \
+            -cf - clash \
+            | gzip -9n > "$ARCHIVE_PATH"
 
-          # 5. UPX 5.3.1 极限压缩（独立输出文件 + 分级超时兜底 + 实际命中策略记录）
-          rm -f clash.upx
-          if timeout -k 10 480 upx --best --lzma --all-filters -o clash.upx clash.raw; then
-            PACK_MODE="lzma+all-filters"
-          else
-            rm -f clash.upx
-            if timeout -k 10 300 upx --best --lzma -o clash.upx clash.raw; then
-              PACK_MODE="lzma"
-            else
-              rm -f clash.upx
-              timeout -k 10 180 upx --best -o clash.upx clash.raw
-              PACK_MODE="nrv-best"
-            fi
-          fi
-          mv -f clash.upx clash
-          rm -f clash.raw
-          upx -t clash
+          TAR_BYTES=$(stat -c%s "$ARCHIVE_PATH")
+          RATIO=$(awk -v u="$UPX_BYTES" -v r="$RAW_BYTES" 'BEGIN { printf "%.2f%%", (u / r) * 100 }')
 
-          # 原生架构直接验证加壳后可执行
-          if [ "${GOOS}" = "linux" ] && [ "${GOARCH}" = "amd64" ]; then
-            ./clash -v
-          fi
-
-          # 6. ustar 兼容格式 + 最高级别确定性 gzip 打包为 tar.gz
-          TAR_NAME="clash-${ARCH_SUFFIX}.tar.gz"
-          tar --format=ustar --owner=0 --group=0 --numeric-owner --mode='0755' --mtime='@0' -cf - clash | gzip -9n > "${TAR_NAME}"
-
-          echo "压缩策略: ${PACK_MODE} | 原始 ${RAW_SIZE} -> UPX $(du -h clash | cut -f1) ($(stat -c%s clash) bytes) -> tar.gz $(du -h "${TAR_NAME}" | cut -f1) ($(stat -c%s "${TAR_NAME}") bytes)"
+          echo "=== Build Summary (${{ matrix.artifact }}) ==="
+          echo "UPX Mode  : ${UPX_MODE}"
+          echo "clash.raw : ${RAW_BYTES} B ($(numfmt --to=iec-i --suffix=B "$RAW_BYTES"))"
+          echo "clash     : ${UPX_BYTES} B ($(numfmt --to=iec-i --suffix=B "$UPX_BYTES")) [${RATIO}]"
+          echo "tar.gz    : ${TAR_BYTES} B ($(numfmt --to=iec-i --suffix=B "$TAR_BYTES"))"
 
       - name: Upload Artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
-          name: core-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.goarm && format('v{0}', matrix.goarm) || '' }}${{ matrix.gomips && format('-{0}', matrix.gomips) || '' }}
-          path: "clash-*.tar.gz"
+          name: core-${{ matrix.artifact }}
+          path: ${{ runner.temp }}/dist/${{ matrix.artifact }}
           if-no-files-found: error
-          compression-level: 0
           retention-days: 1
 
   push_to_repo:
-    name: Push binaries to repository
+    if: github.ref_type == 'branch'
     needs: build
     runs-on: ubuntu-26.04
     timeout-minutes: 10
@@ -550,45 +732,65 @@ jobs:
       contents: write
 
     steps:
-      - name: Checkout Current Repository
-        uses: actions/checkout@v7
+      - name: Checkout Target Repository
+        uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref_name }}
+          fetch-depth: 1
 
-      - name: Prepare Target Directory
-        run: |
-          set -euo pipefail
-          mkdir -p mihomo
-          rm -f mihomo/clash-*.tar.gz
-
-      - name: Download Built Binaries
-        uses: actions/download-artifact@v8
+      - name: Download All Artifacts to Staging
+        uses: actions/download-artifact@v4
         with:
           pattern: core-*
-          path: mihomo/
+          path: .artifact_staging
           merge-multiple: true
 
-      - name: Commit and Push
+      - name: Verify, Replace, Commit and Push
+        shell: bash
         run: |
           set -euo pipefail
+          trap 'rm -rf .artifact_staging' EXIT
 
-          if [ "${GITHUB_REF_TYPE}" != "branch" ]; then
-            echo "当前触发引用 (${GITHUB_REF}) 非分支，拒绝推送。"
-            exit 1
-          fi
+          FILES=(
+            "clash-linux-amd64.tar.gz"
+            "clash-linux-arm64.tar.gz"
+            "clash-linux-armv7.tar.gz"
+            "clash-linux-mipsle-softfloat.tar.gz"
+          )
 
-          for f in clash-linux-amd64.tar.gz clash-linux-arm64.tar.gz clash-linux-armv7.tar.gz clash-linux-mipsle-softfloat.tar.gz; do
-            test -s "mihomo/${f}" || { echo "缺失或空文件: mihomo/${f}"; exit 1; }
+          echo "=== 1. Verify Staging Archives ==="
+          for f in "${FILES[@]}"; do
+            p=".artifact_staging/$f"
+            test -s "$p" || { echo "FATAL: missing or empty $p"; exit 1; }
+            gzip -t "$p"
+            entries=$(tar -tzf "$p")
+            if [ "$entries" != "clash" ]; then
+              echo "FATAL: unexpected tar entries in $p: [$entries]"
+              exit 1
+            fi
           done
+          echo "All 4 staging archives verified (non-empty, gzip -t OK, single entry 'clash')."
 
-          ls -lh mihomo/
-          git config --local user.email "github-actions[bot]@users.noreply.github.com"
-          git config --local user.name "github-actions[bot]"
-          git add -A mihomo/
+          echo "=== 2. Replace mihomo/ Artifacts ==="
+          mkdir -p mihomo
+          STAGE_PATHS=()
+          for f in "${FILES[@]}"; do
+            mv -f ".artifact_staging/$f" "mihomo/$f"
+            STAGE_PATHS+=("mihomo/$f")
+          done
+          rm -rf .artifact_staging
 
+          ls -lh "${STAGE_PATHS[@]}"
+          sha256sum "${STAGE_PATHS[@]}"
+
+          echo "=== 3. Commit and Push ==="
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -- "${STAGE_PATHS[@]}"
           if git diff --cached --quiet; then
-            echo "No changes to commit"
-          else
-            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (Go 1.22 + UPX 5.3.1 + Tier1+Hy1-Pruned + no_easytier)"
-            git push origin "HEAD:${GITHUB_REF_NAME}"
+            echo "No artifact changes detected; skipping commit and push."
+            exit 0
           fi
+
+          git commit -m "chore(mihomo): update pruned cores to ${MIHOMO_VERSION}"
+          git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
