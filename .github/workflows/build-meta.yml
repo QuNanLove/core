@@ -47,7 +47,7 @@ jobs:
 
     steps:
       - name: Checkout Mihomo Source (${{ env.MIHOMO_VERSION }})
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: MetaCubeX/mihomo
           ref: ${{ env.MIHOMO_VERSION }}
@@ -55,7 +55,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Go 1.22 (Locked)
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.22'
           cache: true
@@ -86,9 +86,11 @@ jobs:
             "strings"
           )
 
+          // Protocols that MUST remain intact and MUST NOT be redirected to Reject.
+          var mustKeep = []string{"vless", "vmess", "hysteria2", "ss", "trojan"}
+          var mustKeepStems = []string{"vless", "vmess", "hysteria2", "shadowsocks", "trojan"}
+
           // Core pruning targets (emit WARN if missing in adapter/parser.go).
-          // Retained protocols: vless, vmess, hysteria2, ss, trojan, tuic, http, socks5,
-          // direct, reject, dns, compatible, pass.
           var coreTargets = map[string]bool{
             // Tier-1 heavy / VPN protocols
             "shadowquic": true,
@@ -153,6 +155,20 @@ jobs:
             "/transport/sudoku",
             "/transport/trusttunnel",
             "/transport/anytls",
+          }
+
+          func validateConfig() error {
+            for _, p := range mustKeep {
+              if coreTargets[p] || aliasTargets[p] || extraTargetFileStems[p] {
+                return fmt.Errorf("must-keep protocol %q conflicts with pruning targets", p)
+              }
+            }
+            for _, stem := range mustKeepStems {
+              if matchesTargetFile(stem + ".go") {
+                return fmt.Errorf("must-keep file %q matches target file filter", stem+".go")
+              }
+            }
+            return nil
           }
 
           func isTarget(name string) bool {
@@ -267,35 +283,240 @@ jobs:
             return found
           }
 
-          func nodeUsesYqOrIdents(node ast.Node, yqPkgs, removedIdents map[string]bool) bool {
+          func cloneSet(src map[string]bool) map[string]bool {
+            dst := make(map[string]bool, len(src))
+            for k, v := range src {
+              dst[k] = v
+            }
+            return dst
+          }
+
+          func addFieldListNames(fl *ast.FieldList, dst map[string]bool) {
+            if fl == nil {
+              return
+            }
+            for _, f := range fl.List {
+              for _, n := range f.Names {
+                if n.Name != "_" {
+                  dst[n.Name] = true
+                }
+              }
+            }
+          }
+
+          func addExprIdents(exprs []ast.Expr, dst map[string]bool) {
+            for _, e := range exprs {
+              if id, ok := e.(*ast.Ident); ok && id.Name != "_" {
+                dst[id.Name] = true
+              }
+            }
+          }
+
+          func hasScopedRef(node ast.Node, yqPkgs, removedIdents, shadowed map[string]bool) bool {
             if node == nil {
               return false
             }
-            found := false
-            ast.Inspect(node, func(n ast.Node) bool {
-              if found {
+            switch x := node.(type) {
+            case *ast.ImportSpec:
+              return false
+            case *ast.Ident:
+              return !shadowed[x.Name] && removedIdents[x.Name]
+            case *ast.SelectorExpr:
+              if id, ok := x.X.(*ast.Ident); ok {
+                return !shadowed[id.Name] && (yqPkgs[id.Name] || removedIdents[id.Name])
+              }
+              return hasScopedRef(x.X, yqPkgs, removedIdents, shadowed)
+            case *ast.KeyValueExpr:
+              if _, ok := x.Key.(*ast.Ident); !ok {
+                if hasScopedRef(x.Key, yqPkgs, removedIdents, shadowed) {
+                  return true
+                }
+              }
+              return hasScopedRef(x.Value, yqPkgs, removedIdents, shadowed)
+            case *ast.Field:
+              return hasScopedRef(x.Type, yqPkgs, removedIdents, shadowed)
+            case *ast.FieldList:
+              if x == nil {
                 return false
               }
-              switch x := n.(type) {
-              case *ast.SelectorExpr:
-                if id, ok := x.X.(*ast.Ident); ok && (yqPkgs[id.Name] || removedIdents[id.Name]) {
-                  found = true
-                  return false
-                }
-              case *ast.CallExpr:
-                if id, ok := x.Fun.(*ast.Ident); ok && removedIdents[id.Name] {
-                  found = true
-                  return false
-                }
-              case *ast.Ident:
-                if removedIdents[x.Name] {
-                  found = true
-                  return false
+              for _, f := range x.List {
+                if hasScopedRef(f, yqPkgs, removedIdents, shadowed) {
+                  return true
                 }
               }
-              return true
-            })
-            return found
+              return false
+            case *ast.FuncType:
+              if x == nil {
+                return false
+              }
+              return hasScopedRef(x.TypeParams, yqPkgs, removedIdents, shadowed) ||
+                hasScopedRef(x.Params, yqPkgs, removedIdents, shadowed) ||
+                hasScopedRef(x.Results, yqPkgs, removedIdents, shadowed)
+            case *ast.FuncDecl:
+              if hasScopedRef(x.Recv, yqPkgs, removedIdents, shadowed) || hasScopedRef(x.Type, yqPkgs, removedIdents, shadowed) {
+                return true
+              }
+              if x.Body == nil {
+                return false
+              }
+              sc := cloneSet(shadowed)
+              addFieldListNames(x.Recv, sc)
+              addFieldListNames(x.Type.Params, sc)
+              addFieldListNames(x.Type.Results, sc)
+              return hasScopedRef(x.Body, yqPkgs, removedIdents, sc)
+            case *ast.FuncLit:
+              if hasScopedRef(x.Type, yqPkgs, removedIdents, shadowed) {
+                return true
+              }
+              sc := cloneSet(shadowed)
+              addFieldListNames(x.Type.Params, sc)
+              addFieldListNames(x.Type.Results, sc)
+              return hasScopedRef(x.Body, yqPkgs, removedIdents, sc)
+            case *ast.BlockStmt:
+              if x == nil {
+                return false
+              }
+              return hasScopedStmtList(x.List, yqPkgs, removedIdents, cloneSet(shadowed))
+            case *ast.CaseClause:
+              for _, e := range x.List {
+                if hasScopedRef(e, yqPkgs, removedIdents, shadowed) {
+                  return true
+                }
+              }
+              return hasScopedStmtList(x.Body, yqPkgs, removedIdents, cloneSet(shadowed))
+            case *ast.CommClause:
+              sc := cloneSet(shadowed)
+              if x.Comm != nil && hasScopedStmt(x.Comm, yqPkgs, removedIdents, sc) {
+                return true
+              }
+              return hasScopedStmtList(x.Body, yqPkgs, removedIdents, sc)
+            case *ast.IfStmt:
+              sc := cloneSet(shadowed)
+              if x.Init != nil && hasScopedStmt(x.Init, yqPkgs, removedIdents, sc) {
+                return true
+              }
+              return hasScopedRef(x.Cond, yqPkgs, removedIdents, sc) ||
+                hasScopedRef(x.Body, yqPkgs, removedIdents, sc) ||
+                hasScopedRef(x.Else, yqPkgs, removedIdents, sc)
+            case *ast.SwitchStmt:
+              sc := cloneSet(shadowed)
+              if x.Init != nil && hasScopedStmt(x.Init, yqPkgs, removedIdents, sc) {
+                return true
+              }
+              return hasScopedRef(x.Tag, yqPkgs, removedIdents, sc) ||
+                hasScopedRef(x.Body, yqPkgs, removedIdents, sc)
+            case *ast.TypeSwitchStmt:
+              sc := cloneSet(shadowed)
+              if x.Init != nil && hasScopedStmt(x.Init, yqPkgs, removedIdents, sc) {
+                return true
+              }
+              if x.Assign != nil && hasScopedStmt(x.Assign, yqPkgs, removedIdents, sc) {
+                return true
+              }
+              return hasScopedRef(x.Body, yqPkgs, removedIdents, sc)
+            case *ast.ForStmt:
+              sc := cloneSet(shadowed)
+              if x.Init != nil && hasScopedStmt(x.Init, yqPkgs, removedIdents, sc) {
+                return true
+              }
+              return hasScopedRef(x.Cond, yqPkgs, removedIdents, sc) ||
+                hasScopedRef(x.Post, yqPkgs, removedIdents, sc) ||
+                hasScopedRef(x.Body, yqPkgs, removedIdents, sc)
+            case *ast.RangeStmt:
+              if hasScopedRef(x.X, yqPkgs, removedIdents, shadowed) {
+                return true
+              }
+              sc := cloneSet(shadowed)
+              if x.Tok == token.DEFINE {
+                addExprIdents([]ast.Expr{x.Key, x.Value}, sc)
+              } else {
+                if hasScopedRef(x.Key, yqPkgs, removedIdents, sc) || hasScopedRef(x.Value, yqPkgs, removedIdents, sc) {
+                  return true
+                }
+              }
+              return hasScopedRef(x.Body, yqPkgs, removedIdents, sc)
+            case *ast.ValueSpec:
+              if hasScopedRef(x.Type, yqPkgs, removedIdents, shadowed) {
+                return true
+              }
+              for _, v := range x.Values {
+                if hasScopedRef(v, yqPkgs, removedIdents, shadowed) {
+                  return true
+                }
+              }
+              return false
+            case *ast.TypeSpec:
+              return hasScopedRef(x.TypeParams, yqPkgs, removedIdents, shadowed) ||
+                hasScopedRef(x.Type, yqPkgs, removedIdents, shadowed)
+            default:
+              found := false
+              ast.Inspect(node, func(child ast.Node) bool {
+                if found {
+                  return false
+                }
+                if child == nil || child == node {
+                  return true
+                }
+                if hasScopedRef(child, yqPkgs, removedIdents, shadowed) {
+                  found = true
+                }
+                return false
+              })
+              return found
+            }
+          }
+
+          func hasScopedStmt(stmt ast.Stmt, yqPkgs, removedIdents, shadowed map[string]bool) bool {
+            switch s := stmt.(type) {
+            case *ast.AssignStmt:
+              for _, r := range s.Rhs {
+                if hasScopedRef(r, yqPkgs, removedIdents, shadowed) {
+                  return true
+                }
+              }
+              if s.Tok == token.DEFINE {
+                addExprIdents(s.Lhs, shadowed)
+                return false
+              }
+              for _, l := range s.Lhs {
+                if hasScopedRef(l, yqPkgs, removedIdents, shadowed) {
+                  return true
+                }
+              }
+              return false
+            case *ast.DeclStmt:
+              if gd, ok := s.Decl.(*ast.GenDecl); ok {
+                for _, sp := range gd.Specs {
+                  if hasScopedRef(sp, yqPkgs, removedIdents, shadowed) {
+                    return true
+                  }
+                  if vs, ok := sp.(*ast.ValueSpec); ok {
+                    for _, n := range vs.Names {
+                      if n.Name != "_" {
+                        shadowed[n.Name] = true
+                      }
+                    }
+                  }
+                }
+                return false
+              }
+              return hasScopedRef(s, yqPkgs, removedIdents, shadowed)
+            default:
+              return hasScopedRef(stmt, yqPkgs, removedIdents, shadowed)
+            }
+          }
+
+          func hasScopedStmtList(list []ast.Stmt, yqPkgs, removedIdents, shadowed map[string]bool) bool {
+            for _, st := range list {
+              if hasScopedStmt(st, yqPkgs, removedIdents, shadowed) {
+                return true
+              }
+            }
+            return false
+          }
+
+          func nodeUsesYqOrIdents(node ast.Node, yqPkgs, removedIdents map[string]bool) bool {
+            return hasScopedRef(node, yqPkgs, removedIdents, map[string]bool{})
           }
 
           func buildPanicStmt(msg string) ast.Stmt {
@@ -335,24 +556,29 @@ jobs:
             return false
           }
 
-          func hasGoEmbed(src []byte) bool {
+          func hasUnsafeDirective(src []byte) string {
             for _, line := range strings.Split(string(src), "\n") {
-              if strings.HasPrefix(strings.TrimSpace(line), "//go:embed") {
-                return true
+              t := strings.TrimSpace(line)
+              if strings.HasPrefix(t, "//go:embed") {
+                return "//go:embed"
+              }
+              if strings.HasPrefix(t, "//go:linkname") {
+                return "//go:linkname"
               }
             }
-            return false
+            return ""
           }
 
           func extractBuildHeaders(src []byte) string {
             var headers []string
             for _, line := range strings.Split(string(src), "\n") {
-              trimmed := strings.TrimSpace(line)
+              clean := strings.TrimRight(line, "\r")
+              trimmed := strings.TrimSpace(clean)
               if strings.HasPrefix(trimmed, "package ") {
                 break
               }
               if strings.HasPrefix(trimmed, "//go:build ") || strings.HasPrefix(trimmed, "// +build ") {
-                headers = append(headers, line)
+                headers = append(headers, clean)
               }
             }
             if len(headers) == 0 {
@@ -362,8 +588,8 @@ jobs:
           }
 
           func writeFormattedAST(path string, src []byte, fset *token.FileSet, file *ast.File) error {
-            if hasGoEmbed(src) {
-              return fmt.Errorf("refusing to rewrite file containing //go:embed: %s", path)
+            if dir := hasUnsafeDirective(src); dir != "" {
+              return fmt.Errorf("refusing to rewrite file containing %s (%s)", dir, path)
             }
             var buf bytes.Buffer
             if err := format.Node(&buf, fset, file); err != nil {
@@ -408,6 +634,14 @@ jobs:
           func removeBannedImports(file *ast.File) bool {
             return removeImportsByPred(file, func(_ *ast.ImportSpec, impPath string) bool {
               return isBannedImport(impPath)
+            })
+          }
+
+          func removeOrphanImports(file *ast.File, usedBefore map[string]bool) bool {
+            usedAfter := collectUsedPkgIdents(file)
+            return removeImportsByPred(file, func(is *ast.ImportSpec, _ string) bool {
+              name, ok := importLocalName(is)
+              return ok && usedBefore[name] && !usedAfter[name]
             })
           }
 
@@ -517,6 +751,73 @@ jobs:
             return ok && br.Tok == token.FALLTHROUGH
           }
 
+          func isProxyDispatchSwitch(sw *ast.SwitchStmt) bool {
+            if sw.Body == nil {
+              return false
+            }
+            hasVless, hasVmess := false, false
+            for _, stmt := range sw.Body.List {
+              cc, ok := stmt.(*ast.CaseClause)
+              if !ok {
+                continue
+              }
+              for _, expr := range cc.List {
+                if bl, ok := expr.(*ast.BasicLit); ok && bl.Kind == token.STRING {
+                  if val, err := strconv.Unquote(bl.Value); err == nil {
+                    if val == "vless" {
+                      hasVless = true
+                    } else if val == "vmess" {
+                      hasVmess = true
+                    }
+                  }
+                }
+              }
+            }
+            return hasVless && hasVmess
+          }
+
+          func bodyCallsReject(body []ast.Stmt) bool {
+            found := false
+            ast.Inspect(&ast.BlockStmt{List: body}, func(n ast.Node) bool {
+              if found {
+                return false
+              }
+              if id, ok := n.(*ast.Ident); ok && id.Name == "NewRejectWithOption" {
+                found = true
+                return false
+              }
+              return true
+            })
+            return found
+          }
+
+          func verifyKeptProtocolsInSwitch(sw *ast.SwitchStmt) error {
+            found := map[string]*ast.CaseClause{}
+            for _, stmt := range sw.Body.List {
+              cc, ok := stmt.(*ast.CaseClause)
+              if !ok {
+                continue
+              }
+              for _, expr := range cc.List {
+                if bl, ok := expr.(*ast.BasicLit); ok && bl.Kind == token.STRING {
+                  if val, err := strconv.Unquote(bl.Value); err == nil {
+                    found[val] = cc
+                  }
+                }
+              }
+            }
+            for _, p := range mustKeep {
+              cc, ok := found[p]
+              if !ok {
+                return fmt.Errorf("must-keep protocol %q missing from proxy switch", p)
+              }
+              if bodyCallsReject(cc.Body) {
+                return fmt.Errorf("must-keep protocol %q was unexpectedly redirected to Reject", p)
+              }
+            }
+            return nil
+          }
+
           func pruneAdapterParser(path string) error {
             src, err := os.ReadFile(path)
             if err != nil {
@@ -528,14 +829,21 @@ jobs:
               return err
             }
 
+            usedBefore := collectUsedPkgIdents(file)
             hits := map[string]bool{}
             changed := false
+            dispatchSwitches := 0
+            var walkErr error
 
             ast.Inspect(file, func(n ast.Node) bool {
+              if walkErr != nil {
+                return false
+              }
               sw, ok := n.(*ast.SwitchStmt)
-              if !ok || sw.Body == nil {
+              if !ok || !isProxyDispatchSwitch(sw) {
                 return true
               }
+              dispatchSwitches++
               var newList []ast.Stmt
               for _, stmt := range sw.Body.List {
                 cc, ok := stmt.(*ast.CaseClause)
@@ -559,6 +867,16 @@ jobs:
                   newList = append(newList, cc)
                   continue
                 }
+                if len(newList) > 0 {
+                  if prev, ok := newList[len(newList)-1].(*ast.CaseClause); ok && caseEndsWithFallthrough(prev) {
+                    walkErr = fmt.Errorf("unsafe fallthrough before pruned proxy case in %s", path)
+                    return false
+                  }
+                }
+                if len(keptExprs) > 0 && caseEndsWithFallthrough(cc) {
+                  walkErr = fmt.Errorf("unsafe fallthrough in split proxy case in %s", path)
+                  return false
+                }
                 changed = true
                 if len(keptExprs) == 0 {
                   cc.Body = buildRejectBody()
@@ -573,10 +891,23 @@ jobs:
                 }
               }
               sw.Body.List = newList
+              if err := verifyKeptProtocolsInSwitch(sw); err != nil {
+                walkErr = err
+                return false
+              }
               return true
             })
 
+            if walkErr != nil {
+              return walkErr
+            }
+            if dispatchSwitches == 0 {
+              return fmt.Errorf("proxy dispatch switch (vless/vmess) not found in %s", path)
+            }
             if removeBannedImports(file) {
+              changed = true
+            }
+            if removeOrphanImports(file, usedBefore) {
               changed = true
             }
 
@@ -591,9 +922,10 @@ jobs:
             }
             sort.Strings(hitList)
             sort.Strings(missedList)
-            fmt.Printf("adapter/parser.go redirected to Reject (%d): %s\n", len(hitList), strings.Join(hitList, ", "))
+            fmt.Printf("Proxy parser redirected to Reject (%d) -> %s\n", len(hitList), strings.Join(hitList, ", "))
+            fmt.Printf("AST must-keep non-Reject check passed -> %s\n", strings.Join(mustKeep, ", "))
             if len(missedList) > 0 {
-              fmt.Printf("WARN: core targets not matched in adapter/parser.go: %s\n", strings.Join(missedList, ", "))
+              fmt.Printf("WARN: core targets not matched in %s -> %s\n", path, strings.Join(missedList, ", "))
             }
             if !changed {
               return fmt.Errorf("no targets redirected in %s", path)
@@ -627,6 +959,7 @@ jobs:
                 return err
               }
 
+              usedBefore := collectUsedPkgIdents(file)
               changed := false
               var walkErr error
               var removedCases []string
@@ -687,8 +1020,9 @@ jobs:
                 changed = true
               }
               if changed {
+                removeOrphanImports(file, usedBefore)
                 sort.Strings(removedCases)
-                fmt.Printf("Pruned listener cases in %s: %s\n", path, strings.Join(removedCases, ", "))
+                fmt.Printf("Pruned listener cases in %s -> %s\n", path, strings.Join(removedCases, ", "))
                 return writeFormattedAST(path, src, fset, file)
               }
               return nil
@@ -800,12 +1134,7 @@ jobs:
               if removeBannedImports(file) {
                 changed = true
               }
-
-              usedAfter := collectUsedPkgIdents(file)
-              if removeImportsByPred(file, func(is *ast.ImportSpec, _ string) bool {
-                name, ok := importLocalName(is)
-                return ok && usedBefore[name] && !usedAfter[name]
-              }) {
+              if removeOrphanImports(file, usedBefore) {
                 changed = true
               }
 
@@ -815,7 +1144,7 @@ jobs:
                   fnNames = append(fnNames, k)
                 }
                 sort.Strings(fnNames)
-                fmt.Printf("Pruned generator references in %s (removed funcs: %s)\n", path, strings.Join(fnNames, ", "))
+                fmt.Printf("Pruned generator references in %s (removed funcs -> %s)\n", path, strings.Join(fnNames, ", "))
                 return writeFormattedAST(path, src, fset, file)
               }
               return nil
@@ -908,7 +1237,7 @@ jobs:
                     node.Body.List = []ast.Stmt{buildPanicStmt(stubMsg)}
                   }
                 case *ast.FuncLit:
-                  if !nodeUsesYqOrIdents(node.Type, yqPkgs, nil) && nodeUsesYqOrIdents(node.Body, yqPkgs, nil) {
+                  if !nodeUsesYqOrIdents(node.Type, yqPkgs, nil) && nodeUsesYqOrIdents(node, yqPkgs, nil) {
                     node.Body.List = []ast.Stmt{buildPanicStmt(stubMsg)}
                     return false
                   }
@@ -923,12 +1252,12 @@ jobs:
                   continue
                 }
                 sigUsesYq := (fn.Recv != nil && nodeUsesYqOrIdents(fn.Recv, yqPkgs, nil)) || nodeUsesYqOrIdents(fn.Type, yqPkgs, nil)
-                if !sigUsesYq && nodeUsesYqOrIdents(fn.Body, yqPkgs, nil) {
+                if !sigUsesYq && nodeUsesYqOrIdents(fn, yqPkgs, nil) {
                   fn.Body.List = []ast.Stmt{buildPanicStmt(stubMsg)}
                 }
               }
 
-              // Step 4: Fixed-point cleanup of any remaining yq-typed decls/vars and their callers in this file.
+              // Step 4: Fixed-point cleanup of any remaining yq-typed decls/vars and their scoped callers.
               for {
                 progress := false
                 var keptDecls []ast.Decl
@@ -955,7 +1284,7 @@ jobs:
                       progress = true
                       continue
                     }
-                    if !isMain && d.Body != nil && nodeUsesYqOrIdents(d.Body, yqPkgs, removedIdents) {
+                    if !isMain && d.Body != nil && nodeUsesYqOrIdents(d, yqPkgs, removedIdents) {
                       d.Body.List = []ast.Stmt{buildPanicStmt(stubMsg)}
                       progress = true
                     }
@@ -1005,7 +1334,7 @@ jobs:
                 if !ok || fn.Recv != nil || fn.Name.Name != "main" || fn.Body == nil {
                   continue
                 }
-                if !nodeUsesYqOrIdents(fn.Body, yqPkgs, removedIdents) {
+                if !nodeUsesYqOrIdents(fn, yqPkgs, removedIdents) {
                   continue
                 }
                 ast.Inspect(fn.Body, func(n ast.Node) bool {
@@ -1034,12 +1363,7 @@ jobs:
               removeImportsByPred(file, func(_ *ast.ImportSpec, impPath string) bool {
                 return isYqImport(impPath)
               })
-
-              usedAfter := collectUsedPkgIdents(file)
-              removeImportsByPred(file, func(is *ast.ImportSpec, _ string) bool {
-                name, ok := importLocalName(is)
-                return ok && usedBefore[name] && !usedAfter[name]
-              })
+              removeOrphanImports(file, usedBefore)
 
               if nodeUsesYqOrIdents(file, yqPkgs, nil) {
                 return fmt.Errorf("residual yq reference remained in %s after pruning", path)
@@ -1082,11 +1406,15 @@ jobs:
               }
             }
             sort.Strings(removed)
-            fmt.Printf("Removed files in %s (%d): %s\n", dir, len(removed), strings.Join(removed, ", "))
+            fmt.Printf("Removed files in %s (%d) -> %s\n", dir, len(removed), strings.Join(removed, ", "))
             return nil
           }
 
           func main() {
+            if err := validateConfig(); err != nil {
+              fmt.Fprintf(os.Stderr, "ERROR validateConfig: %v\n", err)
+              os.Exit(1)
+            }
             if err := pruneAdapterParser("adapter/parser.go"); err != nil {
               fmt.Fprintf(os.Stderr, "ERROR pruneAdapterParser: %v\n", err)
               os.Exit(1)
@@ -1148,23 +1476,18 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           set -euo pipefail
+          go version
 
-          echo "=== 1. Assert Core Kept Protocols ==="
+          echo "=== 1. Assert Core Kept Files ==="
           for f in vless.go vmess.go hysteria2.go shadowsocks.go trojan.go; do
             test -f "adapter/outbound/$f" || { echo "FATAL: missing adapter/outbound/$f"; exit 1; }
           done
-          for p in vless vmess hysteria2 ss trojan; do
-            grep -Eq "case[[:space:]].*\"${p}\"" adapter/parser.go || {
-              echo "FATAL: missing case \"$p\" in adapter/parser.go"
-              exit 1
-            }
-          done
-          echo "Core protocol assertions passed (vless, vmess, hysteria2, ss, trojan)."
+          echo "Core outbound files verified (vless, vmess, hysteria2, shadowsocks, trojan)."
 
           echo "=== 2. Hard Dependency Gate (Fail-Fast) ==="
           DEPS=$(go list -deps -tags no_easytier .)
 
-          BANNED_RE='jls-quic-go|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|enfein/mieru|metacubex/ssh|easytier/easytier|metacubex/wazero|metacubex/gopacket|metacubex/yq|mihomo/transport/naive|mihomo/listener/naive|mihomo/transport/ssr|mihomo/transport/snell|mihomo/listener/snell|mihomo/transport/sudoku|mihomo/listener/sudoku|mihomo/transport/trusttunnel|mihomo/listener/trusttunnel|mihomo/transport/anytls|mihomo/listener/anytls'
+          BANNED_RE='jls-quic-go|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|enfein/mieru|metacubex/ssh|easytier/easytier|metacubex/wazero|metacubex/gopacket|coreos/go-iptables|metacubex/yq|mihomo/(transport|listener)/(shadowquic|zerotier|wireguard|masque|mieru|ssh|openvpn|hysteria|naive|ssr|shadowsocksr|snell|sudoku|trusttunnel|anytls)(/|$)'
           LEAKED=$(printf '%s\n' "$DEPS" | grep -E "$BANNED_RE" || true)
           if [ -n "$LEAKED" ]; then
             echo "FATAL: banned dependencies leaked into build graph:"
@@ -1182,13 +1505,17 @@ jobs:
           echo "=== 2b. v1.19.36 Transitive Diagnostics (Informational) ==="
           printf '%s\n' "$DEPS" | grep -Ei 'yq|envsubst|fatih/color|elliotchance/orderedmap|naive|sudoku|trusttunnel|anytls' || echo "(none matched)"
 
-          echo "=== 3. Compile Static Binary ==="
+          echo "=== 3. Compile Static Binary (Deterministic BuildTime) ==="
           OUT_DIR=$(mktemp -d)
           DIST_DIR="${RUNNER_TEMP}/dist"
+          rm -rf "$DIST_DIR"
           mkdir -p "$DIST_DIR"
           trap 'rm -rf "$OUT_DIR"' EXIT
 
-          BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          COMMIT_EPOCH=$(git log -1 --format=%ct)
+          BUILD_TIME=$(date -u -d "@${COMMIT_EPOCH}" +%Y-%m-%dT%H:%M:%SZ)
+          echo "Deterministic BuildTime (Tag Commit): ${BUILD_TIME}"
+
           go build \
             -tags no_easytier \
             -trimpath \
@@ -1200,20 +1527,58 @@ jobs:
 
           echo "=== 4. UPX 3-Tier Compression with Timeout ==="
           UPX_MODE=""
-          if timeout 480 upx --best --lzma --all-filters -o "$OUT_DIR/clash" "$OUT_DIR/clash.raw"; then
+          if timeout -k 10 480 upx --best --lzma --all-filters -o "$OUT_DIR/clash" "$OUT_DIR/clash.raw"; then
             UPX_MODE="lzma+all-filters"
-          elif rm -f "$OUT_DIR/clash" && timeout 300 upx --best --lzma -o "$OUT_DIR/clash" "$OUT_DIR/clash.raw"; then
+          elif rm -f "$OUT_DIR/clash" && timeout -k 10 300 upx --best --lzma -o "$OUT_DIR/clash" "$OUT_DIR/clash.raw"; then
             UPX_MODE="lzma"
           else
             rm -f "$OUT_DIR/clash"
-            timeout 180 upx --best -o "$OUT_DIR/clash" "$OUT_DIR/clash.raw"
+            timeout -k 10 180 upx --best -o "$OUT_DIR/clash" "$OUT_DIR/clash.raw"
             UPX_MODE="nrv-best"
           fi
           chmod 0755 "$OUT_DIR/clash"
           upx -t "$OUT_DIR/clash"
 
           if [ "${GOARCH}" = "amd64" ]; then
+            echo "=== 4b. amd64 Runtime & Offline Config Smoke Test ==="
             "$OUT_DIR/clash" -v
+            SMOKE_DIR="$OUT_DIR/smoke"
+            mkdir -p "$SMOKE_DIR"
+            cat << 'SMOKE_EOF' > "$SMOKE_DIR/config.yaml"
+          mode: rule
+          log-level: warning
+          dns:
+            enable: false
+          proxies:
+            - { name: keep-vless, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-4111-8111-111111111111, tls: true, network: tcp }
+            - { name: keep-vmess, type: vmess, server: 127.0.0.1, port: 443, uuid: 11111111-1111-4111-8111-111111111111, alterId: 0, cipher: auto }
+            - { name: keep-hy2, type: hysteria2, server: 127.0.0.1, port: 443, ports: "20000-20010", hop-interval: 25, password: testpass, up: "50 Mbps", down: "500 Mbps" }
+            - { name: keep-ss, type: ss, server: 127.0.0.1, port: 8388, cipher: aes-128-gcm, password: testpass }
+            - { name: keep-trojan, type: trojan, server: 127.0.0.1, port: 443, password: testpass }
+            - { name: pruned-wg, type: wireguard, server: 127.0.0.1, port: 51820 }
+            - { name: pruned-naive, type: naive, server: 127.0.0.1, port: 443 }
+            - { name: pruned-sudoku, type: sudoku, server: 127.0.0.1, port: 443 }
+            - { name: pruned-hy1, type: hysteria, server: 127.0.0.1, port: 443 }
+            - { name: pruned-ssr, type: ssr, server: 127.0.0.1, port: 443 }
+          proxy-groups:
+            - name: smoke-group
+              type: select
+              proxies:
+                - keep-vless
+                - keep-vmess
+                - keep-hy2
+                - keep-ss
+                - keep-trojan
+                - pruned-wg
+                - pruned-naive
+                - pruned-sudoku
+                - pruned-hy1
+                - pruned-ssr
+          rules:
+            - MATCH,smoke-group
+          SMOKE_EOF
+            timeout -k 5 30 "$OUT_DIR/clash" -t -d "$SMOKE_DIR" -f "$SMOKE_DIR/config.yaml"
+            echo "Offline smoke test passed (5 kept protocols + 5 pruned Reject fallbacks)."
           fi
 
           UPX_BYTES=$(stat -c%s "$OUT_DIR/clash")
@@ -1237,7 +1602,7 @@ jobs:
           echo "tar.gz    : ${TAR_BYTES} B ($(numfmt --to=iec-i --suffix=B "$TAR_BYTES"))"
 
       - name: Upload Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: core-${{ matrix.artifact }}
           path: ${{ runner.temp }}/dist/${{ matrix.artifact }}
@@ -1254,12 +1619,12 @@ jobs:
 
     steps:
       - name: Checkout Target Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 1
 
       - name: Download All Artifacts to Staging
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: core-*
           path: .artifact_staging
